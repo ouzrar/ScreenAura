@@ -185,6 +185,14 @@ namespace ScreenAura
             open.Font = new Font(open.Font, FontStyle.Bold);   // the double-click action
             menu.Items.Add(open);
             menu.Items.Add(_toggleItem);
+            var modeMenu = new ToolStripMenuItem("Mode");
+            for (int i = 0; i < Config.Modes.Length; i++)
+            {
+                string key = Config.Modes[i];
+                modeMenu.DropDownItems.Add(new ToolStripMenuItem(Config.ModeNames[i], null, (s, e) => SetMode(key)) { Tag = key });
+            }
+            menu.Opening += (s, e) => { foreach (ToolStripMenuItem item in modeMenu.DropDownItems) item.Checked = (string)item.Tag == _cfg.ModeKey; };
+            menu.Items.Add(modeMenu);
             menu.Items.Add(BuildSettingsMenu());
             int settingsAt = menu.Items.Count - 1;
             // The window can change what the quick presets show: rebuild them each time the menu opens.
@@ -281,6 +289,13 @@ namespace ScreenAura
         internal void ApplyTuning() { _tuningDirty = true; QueueSave(); }       // colour, smoothing, edge depth, bars, gains, fps
         internal void ApplyLayout() { _layoutDirty = true; QueueSave(); }       // segment counts, start corner, direction, order
         internal void ApplyCapture() { _captureDirty = true; QueueSave(); }     // screen, capture method, HDR white
+        internal void SetMode(string mode)                                      // screen, music, mic, colour, rainbow
+        {
+            _cfg.Mode = mode;
+            _captureDirty = true;   // the screen is only read in screen mode
+            _layoutDirty = true;
+            QueueSave();
+        }
         internal void ApplyBrightness()
         {
             try { _client?.SetBrightness(_cfg.Brightness); } catch (Exception ex) { Log.Write("SetBrightness: " + ex.Message); }
@@ -695,8 +710,11 @@ namespace ScreenAura
                 Log.Write("Layout: " + _layout.Summary);
                 _client = new GoveeClient(ip, _cfg.StretchToFit);
                 _client.SetGain(_cfg);
-                _capture = ScreenCapture.Create(_cfg);
-                Log.Write("Capture: " + _capture.Description);
+                if (_cfg.ModeKey == "screen")
+                {
+                    _capture = ScreenCapture.Create(_cfg);
+                    Log.Write("Capture: " + _capture.Description);
+                }
                 _client.Activate(_cfg.Brightness);
 
                 _running = true;
@@ -817,8 +835,12 @@ namespace ScreenAura
             int barsThreshold = -1;
             var wholeScreen = new[] { 0.0, 0.0, 1.0, 1.0 };
             double[] pic = wholeScreen;
+            string mode = "screen";   // what drives the lights; anything but "screen" comes from `show`
+            LightShow show = null;
+            double lastFrameAt = 0;
             void PlaceZones()
             {
+                if (_capture == null) return;   // not in screen mode
                 for (int z = 0; z < n; z++)
                     layout.Rect(z, pic, _cfg.EdgeDepth, _capture.Aspect, rects[z] ?? (rects[z] = new double[4]));
             }
@@ -860,15 +882,16 @@ namespace ScreenAura
             }
             void Rebuild(bool first)
             {
+                mode = _cfg.ModeKey;
                 if (_captureDirty)
                 {
                     _captureDirty = false;
                     var old = _capture;
-                    var fresh = ScreenCapture.Create(_cfg);
+                    var fresh = mode == "screen" ? ScreenCapture.Create(_cfg) : null;   // the other modes do not read the screen
                     _capture = fresh;
                     old?.Dispose();
-                    if (!_running) { _capture = null; fresh.Dispose(); return; }   // Stop() ran meanwhile
-                    Log.Write("Capture: " + fresh.Description);
+                    if (!_running) { _capture = null; fresh?.Dispose(); return; }   // Stop() ran meanwhile
+                    if (fresh != null) Log.Write("Capture: " + fresh.Description);
                     bars = null;   // new grid: detect the bars afresh
                     timed = 0;
                     workMs = 0;
@@ -888,6 +911,9 @@ namespace ScreenAura
                 ema = new double[n * 3];
                 primed = false;
                 rects = new double[n][];
+                show?.Dispose();
+                show = mode == "screen" ? null : new LightShow(_cfg, layout, mode, Log.Write);
+                if (!first || show != null) Log.Write("Mode: " + mode);
                 Retune();
             }
             double Tone(double v)
@@ -937,46 +963,52 @@ namespace ScreenAura
                         if (_layoutDirty || _captureDirty) { _layoutDirty = false; _tuningDirty = false; Rebuild(false); }
                         else if (_tuningDirty) { _tuningDirty = false; Retune(); }
 
-                        _capture.Capture();
-                        if (bars != null && bars.Update(_capture.Bits, _capture.GridWidth, _capture.GridHeight, clock.ElapsedMilliseconds))
+                        double frameAt = clock.Elapsed.TotalSeconds;
+                        if (show != null) show.Frame(outRgb, frameAt - lastFrameAt);   // music, colour, rainbow
+                        else
                         {
-                            PlaceZones();
-                            barLogDue = true;
-                        }
-                        if (barLogDue && clock.ElapsedMilliseconds - barLogAt >= 30000)   // at most two lines a minute
-                        {
-                            barLogDue = false;
-                            barLogAt = clock.ElapsedMilliseconds;
-                            Log.Write("Black bars: top/bottom " + Math.Round(pic[1] * 100) + "%, left/right " + Math.Round(pic[0] * 100) + "% of the screen");
-                        }
-                        for (int z = 0; z < n; z++)
-                        {
-                            var q = rects[z];
-                            _capture.AverageRegion(q[0], q[1], q[2], q[3], cur, z * 3);
-                        }
-
-                        if (primed) Smooth(ema, cur, s, adaptive, cut);
-                        else for (int i = 0; i < cur.Length; i++) ema[i] = cur[i];
-                        primed = true;
-
-                        for (int z = 0; z < n; z++)
-                        {
-                            int o = z * 3;
-                            double r = ema[o], g = ema[o + 1], b = ema[o + 2];
-                            if (dark > 0) DarkCut(ref r, ref g, ref b, dark);   // on the picture's own brightness, before any boost
-                            if (sat != 1.0)
+                            _capture.Capture();
+                            if (bars != null && bars.Update(_capture.Bits, _capture.GridWidth, _capture.GridHeight, clock.ElapsedMilliseconds))
                             {
-                                double gray = 0.299 * r + 0.587 * g + 0.114 * b;
-                                r = gray + (r - gray) * sat;
-                                g = gray + (g - gray) * sat;
-                                b = gray + (b - gray) * sat;
+                                PlaceZones();
+                                barLogDue = true;
                             }
-                            double pr = Tone(r), pg = Tone(g), pb = Tone(b);
-                            if (glow > 0) Glow(ref pr, ref pg, ref pb, glow);   // before the colour matrix, so the lift comes out as corrected white
-                            outRgb[o] = Clamp(m[0] * pr + m[1] * pg + m[2] * pb);
-                            outRgb[o + 1] = Clamp(m[3] * pr + m[4] * pg + m[5] * pb);
-                            outRgb[o + 2] = Clamp(m[6] * pr + m[7] * pg + m[8] * pb);
+                            if (barLogDue && clock.ElapsedMilliseconds - barLogAt >= 30000)   // at most two lines a minute
+                            {
+                                barLogDue = false;
+                                barLogAt = clock.ElapsedMilliseconds;
+                                Log.Write("Black bars: top/bottom " + Math.Round(pic[1] * 100) + "%, left/right " + Math.Round(pic[0] * 100) + "% of the screen");
+                            }
+                            for (int z = 0; z < n; z++)
+                            {
+                                var q = rects[z];
+                                _capture.AverageRegion(q[0], q[1], q[2], q[3], cur, z * 3);
+                            }
+
+                            if (primed) Smooth(ema, cur, s, adaptive, cut);
+                            else for (int i = 0; i < cur.Length; i++) ema[i] = cur[i];
+                            primed = true;
+
+                            for (int z = 0; z < n; z++)
+                            {
+                                int o = z * 3;
+                                double r = ema[o], g = ema[o + 1], b = ema[o + 2];
+                                if (dark > 0) DarkCut(ref r, ref g, ref b, dark);   // on the picture's own brightness, before any boost
+                                if (sat != 1.0)
+                                {
+                                    double gray = 0.299 * r + 0.587 * g + 0.114 * b;
+                                    r = gray + (r - gray) * sat;
+                                    g = gray + (g - gray) * sat;
+                                    b = gray + (b - gray) * sat;
+                                }
+                                double pr = Tone(r), pg = Tone(g), pb = Tone(b);
+                                if (glow > 0) Glow(ref pr, ref pg, ref pb, glow);   // before the colour matrix, so the lift comes out as corrected white
+                                outRgb[o] = Clamp(m[0] * pr + m[1] * pg + m[2] * pb);
+                                outRgb[o + 1] = Clamp(m[3] * pr + m[4] * pg + m[5] * pb);
+                                outRgb[o + 2] = Clamp(m[6] * pr + m[7] * pg + m[8] * pb);
+                            }
                         }
+                        lastFrameAt = frameAt;
 
                         long ar = 0, ag = 0, ab = 0;
                         for (int z = 0; z < n; z++) { ar += outRgb[z * 3]; ag += outRgb[z * 3 + 1]; ab += outRgb[z * 3 + 2]; }
@@ -1009,6 +1041,7 @@ namespace ScreenAura
             finally
             {
                 timeEndPeriod(1);
+                show?.Dispose();
             }
         }
 

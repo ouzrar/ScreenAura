@@ -2,7 +2,8 @@
 
 **Screen sync for the Govee H6168 TV backlight.** ScreenAura watches the edges of your screen and
 sends their colours to the strips behind the TV, over your local network: no Govee account, no
-cloud, nothing to install. It is one small Windows exe with a main window and a tray icon.
+cloud, nothing to install. It can also follow music, the microphone, or show a colour or a
+rainbow. It is one small Windows exe with a main window and a tray icon.
 
 By **A. Ouzrar**.
 
@@ -20,6 +21,35 @@ For a strip that is not tested, pick it under **Strip layout → Strip model** (
 enter the segment counts), then run **Test segments** to see whether the strip follows.
 
 The strip needs **LAN Control** switched on, see [Set up the strip](#set-up-the-strip-once).
+
+## Modes
+
+Pick one under **Lights follow** in the window, in the **Mode** menu, or from the tray icon.
+
+| Mode | The lights follow |
+|------|-------------------|
+| **Screen** | The edges of the screen. This is the main mode; everything under [What it does](#what-it-does) is about it |
+| **Music (PC sound)** | Whatever the PC is playing, in any player or browser. Nothing has to be set up |
+| **Microphone** | The sound in the room, through the default microphone |
+| **One colour** | A fixed colour you choose |
+| **Rainbow** | Colours travelling around the screen |
+
+Music and Microphone have three styles:
+
+- **Spectrum**: bass at the bottom of the screen, treble at the top, each pitch in its own
+  colour, the same on the left and the right.
+- **Pulse**: the whole strip beats with the bass and changes colour on every beat.
+- **Ripple**: every beat starts at the bottom and runs up both sides.
+
+The app follows the volume by itself, so quiet and loud music both fill the strip;
+**Sensitivity** shifts that if the lights stay low or are always full. Sound is only analysed
+in memory to drive the lights. It is never recorded, saved or sent anywhere.
+
+In every mode but Screen the colours go to the strip as they are: of the tuning settings only
+**Brightness** and the red, green and blue gains still apply.
+
+When you stop ScreenAura, the strip goes back to whatever light it showed before. For a static
+light of your choice, use **One colour**.
 
 ## What it does
 
@@ -74,6 +104,7 @@ prompt blocks those answers.
 Starting the app opens a window with every setting on sliders, tick boxes and lists, and a menu
 bar:
 
+- **Mode**: screen, music, microphone, one colour, rainbow.
 - **File**: start or stop streaming, reload or open `config.ini`, open the log, close to tray,
   exit.
 - **Strip**: pick the model, test segments, calibrate colours, find the strip again, close
@@ -138,6 +169,9 @@ ones.
 | `DarkCutoff` | Parts of the picture darker than this share of full brightness are sent as off; brighter parts stay as bright. Raise it when dark parts of the screen still light the strip (`0` = off, try 0.10 to 0.25) |
 | `MinGlow` | Dark parts of the picture never go below this level: they glow dim white instead of going off. `0` = off, so a dark screen gives a dark strip |
 | `GainR`, `GainG`, `GainB` | Per-channel output gain, for strips without a white LED whose white looks tinted |
+| `Mode` | `screen`, `music`, `mic`, `colour` or `rainbow`, see [Modes](#modes) |
+| `MusicStyle`, `MusicSensitivity` | `spectrum`, `pulse` or `ripple`, and how easily sound lights the strip (0.2 to 5) |
+| `Colour`, `EffectSpeed` | The colour for `Mode=colour` as `red,green,blue`, and the rainbow's speed |
 | `CaptureMode` | `gdi` (default) or `dxgi` |
 | `HdrPaperWhiteNits` | `dxgi` on an HDR display: the brightness that counts as full white (0 = ask Windows) |
 
@@ -182,6 +216,8 @@ start, so a new IP address from the router does not lose it.
 | `ScreenCapture.cs` | Capture grid, per-zone averaging, GDI capture |
 | `DxgiCapture.cs` | DXGI Desktop Duplication capture and HDR tone mapping |
 | `BlackBars.cs` | Letterbox and pillarbox detection |
+| `LightShow.cs` | The music, one-colour and rainbow modes |
+| `AudioCapture.cs` | PC sound and microphone input (WASAPI) |
 | `Config.cs` | The flat `key=value` config |
 | `Calibration.cs`, `CameraServer.cs` | The phone-camera colour calibration |
 
@@ -191,7 +227,7 @@ Push a `v*` tag and GitHub Actions builds the exe, stamps it with the tag's vers
 it to a release:
 
 ```bash
-git tag v2.0.0 && git push origin v2.0.0
+git tag v2.1.0 && git push origin v2.1.0
 ```
 
 ## Licence

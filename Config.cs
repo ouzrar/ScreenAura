@@ -47,6 +47,11 @@ namespace ScreenAura
 
         // --- capture ---
         public string CaptureMode = "gdi";  // gdi = GDI StretchBlt; dxgi = Desktop Duplication (HDR, fullscreen games, fast at 4K)
+        public string Mode = "screen";      // what drives the lights: screen, music, mic, colour, rainbow
+        public string MusicStyle = "spectrum";   // music and mic modes: spectrum, pulse, ripple
+        public double MusicSensitivity = 1.0;    // music and mic modes: how easily sound lights the strip
+        public int ColourR = 255, ColourG = 140, ColourB = 40;   // Mode=colour
+        public double EffectSpeed = 1.0;    // Mode=rainbow: how fast the colours travel
         public int HdrPaperWhiteNits = 0;   // dxgi + HDR: brightness that maps to full strip output; 0 = Windows' SDR white level
 
         // --- colour correction (filled in by tray -> Calibrate colours) ---
@@ -55,6 +60,20 @@ namespace ScreenAura
 
         public static string FilePath =>
             Path.Combine(AppContext.BaseDirectory, "config.ini");
+
+        public static readonly string[] Modes = { "screen", "music", "mic", "colour", "rainbow" };
+        public static readonly string[] ModeNames = { "Screen", "Music (PC sound)", "Microphone", "One colour", "Rainbow" };
+        public static readonly string[] MusicStyles = { "spectrum", "pulse", "ripple" };
+
+        // Mode and MusicStyle as one of the known keys (anything else reads as the first).
+        public string ModeKey => Known(Mode, Modes);
+        public string MusicStyleKey => Known(MusicStyle, MusicStyles);
+        private static string Known(string value, string[] keys)
+        {
+            string v = (value ?? "").Trim().ToLowerInvariant();
+            if (v == "color") v = "colour";
+            return Array.IndexOf(keys, v) >= 0 ? v : keys[0];
+        }
 
         public static Config Load()
         {
@@ -108,6 +127,15 @@ namespace ScreenAura
             c.GainB = ClampD(GetDouble(map, "GainB", c.GainB), 0.0, 2.0);
             c.CaptureMode = Get(map, "CaptureMode", c.CaptureMode);
             c.HdrPaperWhiteNits = Clamp(GetInt(map, "HdrPaperWhiteNits", c.HdrPaperWhiteNits), 0, 10000);
+            c.Mode = Get(map, "Mode", c.Mode);
+            c.MusicStyle = Get(map, "MusicStyle", c.MusicStyle);
+            c.MusicSensitivity = ClampD(GetDouble(map, "MusicSensitivity", c.MusicSensitivity), 0.2, 5.0);
+            var colour = Get(map, "Colour", "").Split(',');
+            if (colour.Length == 3 && int.TryParse(colour[0].Trim(), out int cr) && int.TryParse(colour[1].Trim(), out int cg) && int.TryParse(colour[2].Trim(), out int cb))
+            {
+                c.ColourR = Clamp(cr, 0, 255); c.ColourG = Clamp(cg, 0, 255); c.ColourB = Clamp(cb, 0, 255);
+            }
+            c.EffectSpeed = ClampD(GetDouble(map, "EffectSpeed", c.EffectSpeed), 0.1, 5.0);
             c.Ccm = GetDoubles(map, "Ccm", c.Ccm, 9);
             c.CalibPort = Clamp(GetInt(map, "CalibPort", c.CalibPort), 1024, 65535);
 
@@ -225,6 +253,28 @@ namespace ScreenAura
                 "# 0 = use Windows' 'SDR content brightness' for that display. Raise it (e.g. 300) if HDR films look\n" +
                 "# too bright or washed out on the strip, lower it (e.g. 150) if they look dim.\n" +
                 "HdrPaperWhiteNits=" + HdrPaperWhiteNits + "\n" +
+                "\n" +
+                "# Mode: what drives the lights.\n" +
+                "#   screen  = the edges of the screen (everything above applies)\n" +
+                "#   music   = the sound the PC is playing\n" +
+                "#   mic     = the microphone\n" +
+                "#   colour  = one fixed colour (Colour below)\n" +
+                "#   rainbow = colours travelling around the screen\n" +
+                "# In every mode but screen the colours go to the strip as they are: only Brightness and\n" +
+                "# GainR/G/B still apply.\n" +
+                "Mode=" + ModeKey + "\n" +
+                "# MusicStyle: for Mode=music and Mode=mic.\n" +
+                "#   spectrum = bass at the bottom of the screen, treble at the top, each pitch its own colour\n" +
+                "#   pulse    = the whole strip beats with the bass and changes colour on each beat\n" +
+                "#   ripple   = each beat starts at the bottom and runs up both sides\n" +
+                "MusicStyle=" + MusicStyleKey + "\n" +
+                "# MusicSensitivity: 0.2-5. How easily sound lights the strip. The app already adjusts to the\n" +
+                "# volume by itself; raise this if the lights stay low, lower it if they are always full.\n" +
+                "MusicSensitivity=" + MusicSensitivity.ToString(CultureInfo.InvariantCulture) + "\n" +
+                "# Colour: red,green,blue (0-255 each) for Mode=colour.\n" +
+                "Colour=" + ColourR + "," + ColourG + "," + ColourB + "\n" +
+                "# EffectSpeed: 0.1-5. How fast the rainbow travels (1 = one turn in 9 seconds).\n" +
+                "EffectSpeed=" + EffectSpeed.ToString(CultureInfo.InvariantCulture) + "\n" +
                 "\n" +
                 "# --- Colour calibration ---\n" +
                 "# Ccm: 3x3 colour-correction matrix (row-major), set by tray -> Calibrate colours.\n" +

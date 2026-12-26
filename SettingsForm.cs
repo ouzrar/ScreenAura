@@ -23,6 +23,8 @@ namespace ScreenAura
         private readonly Button _test = new Button { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(140, 0), Padding = new Padding(6, 1, 6, 1) };
         private readonly Preview _preview;
         private readonly ComboBox _model;   // supported strips; picking one fills in the segment counts
+        private ComboBox _mode;     // what drives the lights
+        private bool _modeSync;     // the mode list is being set to match the config, not picked by the user
         private bool _modelSync;   // the model list is being set to match the numbers, not picked by the user
         private readonly System.Collections.Generic.List<Action> _menuRefresh = new System.Collections.Generic.List<Action>();   // sets ticks and labels as a menu opens
 
@@ -51,10 +53,39 @@ namespace ScreenAura
             root.Controls.Add(left, 0, 0);
             root.Controls.Add(right, 1, 0);
 
-            // ---- colour ----
-            var t = Group(left, "Colour");
+            // ---- mode ----
+            var t = Group(left, "Lights");
+            _mode = Choice(t, "Lights follow", Config.Modes, Config.ModeNames, () => _cfg.ModeKey, v => { if (!_modeSync) _app.SetMode(v); }, () => { },
+                "Screen: the edges of the screen. Music: the sound the PC plays. Microphone: the sound in the room. One colour and Rainbow need nothing.");
             Slider(t, "Brightness", 1, 100, 1, "0", () => _cfg.Brightness, v => _cfg.Brightness = (int)v, _app.ApplyBrightness,
-                "The strip's own master brightness.");
+                "The strip's own master brightness, in every mode.");
+            Choice(t, "Music style", Config.MusicStyles, new[] { "Spectrum (bass low, treble high)", "Pulse (whole strip on the beat)", "Ripple (beats run up the sides)" },
+                () => _cfg.MusicStyleKey, v => _cfg.MusicStyle = v, _app.QueueSave, "How Music and Microphone modes move the lights.");
+            Slider(t, "Sensitivity", 0.2, 5, 0.1, "0.0", () => _cfg.MusicSensitivity, v => _cfg.MusicSensitivity = v, _app.QueueSave,
+                "Music and Microphone: how easily sound lights the strip. The app follows the volume by itself; raise this if the lights stay low.");
+            var swatch = new Button { Font = Font, Text = "Choose...", Width = 110, Height = 26, FlatStyle = FlatStyle.Flat };
+            Action paint = () =>
+            {
+                swatch.BackColor = Color.FromArgb(_cfg.ColourR, _cfg.ColourG, _cfg.ColourB);
+                swatch.ForeColor = swatch.BackColor.GetBrightness() > 0.55 ? Color.Black : Color.White;
+            };
+            paint();
+            swatch.Click += (s, e) =>
+            {
+                using (var pick = new ColorDialog { Color = swatch.BackColor, FullOpen = true })
+                    if (pick.ShowDialog(this) == DialogResult.OK)
+                    {
+                        _cfg.ColourR = pick.Color.R; _cfg.ColourG = pick.Color.G; _cfg.ColourB = pick.Color.B;
+                        paint();
+                        _app.QueueSave();
+                    }
+            };
+            Row(t, "Colour", swatch, null, "The colour for One colour mode.");
+            Slider(t, "Rainbow speed", 0.1, 5, 0.1, "0.0", () => _cfg.EffectSpeed, v => _cfg.EffectSpeed = v, _app.QueueSave,
+                "How fast the rainbow travels around the screen.");
+
+            // ---- colour ----
+            t = Group(left, "Screen colour");   // Screen mode only, except the three gains, which apply in every mode
             Slider(t, "Saturation", 0, 3, 0.05, "0.00", () => _cfg.Saturation, v => _cfg.Saturation = v, _app.ApplyTuning,
                 "Colour strength. 1 = as on screen, 2 = vivid, 3 = everything neon.");
             Slider(t, "Gamma", 0.6, 4, 0.05, "0.00", () => _cfg.Gamma, v => _cfg.Gamma = v, _app.ApplyTuning,
@@ -66,7 +97,7 @@ namespace ScreenAura
             Slider(t, "Minimum glow", 0, 60, 1, "0", () => _cfg.MinGlow, v => _cfg.MinGlow = (int)v, _app.ApplyTuning,
                 "Dark parts of the picture never go below this level: they glow dim white instead of going off. 0 = off (a dark screen gives a dark strip).");
             Slider(t, "Red gain", 0, 2, 0.01, "0.00", () => _cfg.GainR, v => _cfg.GainR = v, _app.ApplyTuning,
-                "Multiplies the red channel of everything sent. Lower the channel that tints your white.");
+                "Multiplies the red channel of everything sent, in every mode. Lower the channel that tints your white.");
             Slider(t, "Green gain", 0, 2, 0.01, "0.00", () => _cfg.GainG, v => _cfg.GainG = v, _app.ApplyTuning, null);
             Slider(t, "Blue gain", 0, 2, 0.01, "0.00", () => _cfg.GainB, v => _cfg.GainB = v, _app.ApplyTuning, null);
 
@@ -193,6 +224,14 @@ namespace ScreenAura
             Item(file, "&Close to tray", Close);
             Item(file, "E&xit", () => Later(_app.ExitApp));
 
+            var modes = TopMenu(bar, "&Mode");
+            for (int i = 0; i < Config.Modes.Length; i++)
+            {
+                string key = Config.Modes[i];
+                var one = Item(modes, Config.ModeNames[i], () => _app.SetMode(key));
+                _menuRefresh.Add(() => one.Checked = _cfg.ModeKey == key);
+            }
+
             var strip = TopMenu(bar, "&Strip");
             var model = Item(strip, "&Model", null);
             for (int i = 0; i <= AppInfo.Models.Length; i++)
@@ -312,6 +351,14 @@ namespace ScreenAura
                 ? "Top + right + bottom + left = " + sum
                 : "Top + right + bottom + left = " + sum + ", not " + _cfg.Segments + ": shared out in proportion";
             _sum.ForeColor = sum == _cfg.Segments ? SystemColors.GrayText : Color.Firebrick;
+            // Keep the mode list in step with the config: the tray menu can change it too.
+            int modeAt = Array.IndexOf(Config.Modes, _cfg.ModeKey);
+            if (!_mode.DroppedDown && _mode.SelectedIndex != modeAt)
+            {
+                _modeSync = true;
+                _mode.SelectedIndex = modeAt;
+                _modeSync = false;
+            }
             // Keep the model list in step with the numbers, however they were changed.
             int model = AppInfo.IndexMatching(_cfg);
             if (!_model.DroppedDown && _model.SelectedIndex != model)
@@ -401,7 +448,7 @@ namespace ScreenAura
             return box;
         }
 
-        private void Choice(TableLayoutPanel t, string label, string[] keys, string[] names, Func<string> get, Action<string> set, Action changed, string tip)
+        private ComboBox Choice(TableLayoutPanel t, string label, string[] keys, string[] names, Func<string> get, Action<string> set, Action changed, string tip)
         {
             var box = new ComboBox { Font = Font, DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
             box.Items.AddRange(names);
@@ -409,6 +456,7 @@ namespace ScreenAura
             box.SelectedIndex = at < 0 ? 0 : at;
             box.SelectedIndexChanged += (s, e) => { set(keys[box.SelectedIndex]); changed(); };
             Row(t, label, box, null, tip);
+            return box;
         }
 
         private Button Push(string text, Action click)
