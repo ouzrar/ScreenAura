@@ -19,8 +19,7 @@ By **A. Ouzrar**.
 For a strip that is not tested, pick it under **Strip layout → Strip model** (or **Other** and
 enter the segment counts), then run **Test segments** to see whether the strip follows.
 
-The strip needs **LAN Control** switched on (Govee Home app, your device, settings). Without it
-nothing on your network can reach it.
+The strip needs **LAN Control** switched on, see [Set up the strip](#set-up-the-strip-once).
 
 ## What it does
 
@@ -37,6 +36,28 @@ nothing on your network can reach it.
   phone-camera colour calibration.
 - Turns the strip off when you lock Windows, the display turns off or the PC sleeps, and back on
   afterwards.
+
+## Set up the strip (once)
+
+The Govee Home phone app is needed for this part only.
+
+1. In Govee Home, add the strip and connect it to your Wi-Fi. It must be on the same network as
+   the PC.
+2. Open the strip in the app, go to its settings (the gear icon) and switch on **LAN Control**.
+   If there is no such switch, update the strip's firmware in the app first.
+3. Start ScreenAura. It finds the strip by itself.
+
+After that, ScreenAura talks to the strip directly over your network. It does not use the phone
+app, a Govee account or Govee's servers, so you can close Govee Home, and you do not need it
+on the phone for ScreenAura to keep working. You will want it again to:
+
+- connect the strip to a different Wi-Fi network or a new router,
+- set the strip up again after resetting it (switch LAN Control back on),
+- update the strip's firmware,
+- use Govee's own scenes, music modes or timers.
+
+Govee's desktop app is not needed either. If it is installed, close it while ScreenAura runs,
+because two apps streaming to the strip make it blink.
 
 ## Install
 
