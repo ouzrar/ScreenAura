@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <!-- net48 ships with every Win10/11 -> exe contains only our IL and icon, no runtime to install. -->
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>ScreenAura</AssemblyName>
+    <RootNamespace>ScreenAura</RootNamespace>
+    <!-- Shown in the exe's Properties > Details and in the settings window. -->
+    <Version>2.0.0</Version>
+    <Product>ScreenAura</Product>
+    <AssemblyTitle>ScreenAura</AssemblyTitle>
+    <Description>Screen sync for the Govee H6168 TV backlight, over the local network</Description>
+    <Company>A. Ouzrar</Company>
+    <Authors>A. Ouzrar</Authors>
+    <Copyright>Copyright (c) 2026 A. Ouzrar. MIT licence, see Help &gt; Licence.</Copyright>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Icon of the exe, its taskbar button and a pinned shortcut. -->
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <Deterministic>true</Deterministic>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The same icon again as a managed resource, so the settings window can load every size of it. -->
+    <EmbeddedResource Include="app.ico" LogicalName="app.ico" />
+    <!-- The licence travels inside the exe: Help > Licence shows it. -->
+    <EmbeddedResource Include="LICENSE" LogicalName="LICENSE" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Build-only: lets the .NET 5 SDK target net48 without a separate targeting pack. Not shipped. -->
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>
