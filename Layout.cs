@@ -99,6 +99,29 @@ namespace ScreenAura
             }
         }
 
+        // Where segment k is drawn in a diagram of the whole screen, {x0,y0,x1,y1} (0..1). The zones
+        // of Rect overlap in the corners: the end segments of the left and right edges read the
+        // corner too, under the top and bottom bands. Drawn like that their numbers would hide under
+        // the bands, and from a depth of 1 / (segments on that edge) they would be covered whole. So
+        // here the left and right segments share the height between the two bands evenly, and the
+        // bands are drawn no deeper than DiagramDepth, which leaves every segment a place at any depth.
+        public const double DiagramDepth = 0.35;
+        public void Diagram(int k, double edgeDepth, double aspect, double[] r)
+        {
+            Rect(k, Whole, edgeDepth, aspect, r);
+            double band = Math.Min(DiagramDepth, Math.Min(0.5, edgeDepth * Math.Min(aspect, 1.0)));   // Rect's dy on the whole screen
+            switch (_side[k])
+            {
+                case Top: r[3] = band; break;
+                case Bottom: r[1] = 1 - band; break;
+                default:
+                    r[1] = band + _from[k] * (1 - 2 * band);
+                    r[3] = band + _to[k] * (1 - 2 * band);
+                    break;
+            }
+        }
+        private static readonly double[] Whole = { 0.0, 0.0, 1.0, 1.0 };
+
         // The edge segment k sits on: Top, Right, Bottom or Left.
         public int Side(int k) => _side[k];
 

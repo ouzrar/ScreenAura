@@ -20,6 +20,7 @@ namespace ScreenAura
         private readonly IPEndPoint _device;
         private readonly byte _stretchByte;
         private double _gainR = 1, _gainG = 1, _gainB = 1;   // per-channel trim on every colour sent
+        private int[] _map;                                  // manual colour calibration (ColourMap); null = none
 
         public string Ip { get; }
 
@@ -113,17 +114,28 @@ namespace ScreenAura
         // segment test and the colour calibration all drive the strip through the same trim.
         public void SetGain(double r, double g, double b) { _gainR = r; _gainG = g; _gainB = b; }
 
-        public void SetGain(Config cfg) => SetGain(cfg.GainR, cfg.GainG, cfg.GainB);
+        // Manual colour calibration (see ColourMap). It sits here too, before the gains, so every
+        // mode, the segment test and the phone-camera calibration show the strip's corrected colours.
+        public void SetColourMap(int[] map) { _map = ColourMap.IsIdentity(map) ? null : map; }
 
-        private static byte Scale(byte v, double gain)
+        // Everything the config says about the strip's own colours: the calibration and the gains.
+        public void SetTrim(Config cfg)
+        {
+            SetGain(cfg.GainR, cfg.GainG, cfg.GainB);
+            SetColourMap(cfg.ColourCal);
+        }
+
+        private static byte Scale(double v, double gain)
         {
             double x = v * gain + 0.5;
             return x >= 255 ? (byte)255 : (byte)x;
         }
 
         // rgb = N*3 bytes (R,G,B per zone). Builds the razer colour packet, base64s it, wraps in JSON.
-        public void SendColors(byte[] rgb, int segments)
+        // raw = skip the manual colour calibration (the calibration window sends the values being set).
+        public void SendColors(byte[] rgb, int segments, bool raw = false)
         {
+            int[] map = raw ? null : _map;
             // header: BB 00 <len> B0 <stretch> <segments> + RGB... + XOR checksum
             // <len> is the payload length = stretch(1) + segments(1) + RGB(3N) = 2 + rgb.Length.
             // The device validates this; a wrong value makes it silently drop the packet.
@@ -134,13 +146,15 @@ namespace ScreenAura
             packet[3] = 0xB0;
             packet[4] = _stretchByte;
             packet[5] = (byte)segments;
-            if (_gainR == 1 && _gainG == 1 && _gainB == 1) Buffer.BlockCopy(rgb, 0, packet, 6, rgb.Length);
+            if (map == null && _gainR == 1 && _gainG == 1 && _gainB == 1) Buffer.BlockCopy(rgb, 0, packet, 6, rgb.Length);
             else
                 for (int i = 0; i + 2 < rgb.Length; i += 3)
                 {
-                    packet[6 + i] = Scale(rgb[i], _gainR);
-                    packet[7 + i] = Scale(rgb[i + 1], _gainG);
-                    packet[8 + i] = Scale(rgb[i + 2], _gainB);
+                    double r = rgb[i], g = rgb[i + 1], b = rgb[i + 2];
+                    if (map != null) ColourMap.Apply(map, r, g, b, out r, out g, out b);
+                    packet[6 + i] = Scale(r, _gainR);
+                    packet[7 + i] = Scale(g, _gainG);
+                    packet[8 + i] = Scale(b, _gainB);
                 }
             byte chk = 0;
             for (int i = 0; i < packet.Length - 1; i++) chk ^= packet[i];

@@ -70,7 +70,7 @@ namespace ScreenAura
                     CalibResult res;
                     using (var client = new GoveeClient(cfg.DeviceIp, cfg.StretchToFit))
                     {
-                        client.SetGain(cfg);   // the matrix is fitted on top of the channel gains
+                        client.SetTrim(cfg);   // the matrix is fitted on top of the manual calibration and the channel gains
                         client.Activate(cfg.Brightness);
                         try
                         {
@@ -117,6 +117,20 @@ namespace ScreenAura
         }
     }
 
+    // What the stream did with its last frame in Screen mode, for the Fix colours window.
+    internal sealed class LiveFrame
+    {
+        public byte[] Picture;   // per segment: the picture's colour there (R,G,B)
+        public byte[] Sent;      // per segment: what the strip was sent for it, before the gains
+        // The screen as a picture to look at and pick colours from (ScreenCapture.Detail): BGRA,
+        // GridWidth x GridHeight, top row first; null = none yet. The stream fills two buffers in
+        // turn, so copy it on taking it; GridId changes with every new picture.
+        public byte[] Grid;
+        public int GridWidth, GridHeight, GridId;
+        public byte[] GridPicture;   // per segment: the picture's colour in Grid itself (Picture is smoothed over time, and newer)
+        public double[] Area;        // the part of the screen the segments read, inside any black bars: left, top, right, bottom as shares
+    }
+
     internal sealed class TrayApp : ApplicationContext
     {
         [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint ms);
@@ -131,6 +145,7 @@ namespace ScreenAura
 
         private readonly NotifyIcon _tray;
         private readonly ToolStripMenuItem _toggleItem;
+        private readonly ToolStripMenuItem _powerItem;    // Turn lights off / on
         private readonly ToolStripMenuItem _statusItem;
         private readonly ToolStripMenuItem _testItem;
         private readonly Icon _iconOff;   // muted grey: stopped
@@ -144,6 +159,7 @@ namespace ScreenAura
         private ScreenCapture _capture;
         private Thread _worker;
         private volatile bool _running;
+        private volatile int _run;     // counts stream starts: a worker left over from an earlier start sees it is no longer the current one
         private bool _pausedByLock;    // true when a session lock stopped streaming, so unlock can resume
         private bool _pausedBySleep;   // true when sleep stopped streaming, so wake can resume
         private bool _pausedByDisplay; // true when display-off stopped streaming, so display-on can resume
@@ -158,6 +174,19 @@ namespace ScreenAura
         private volatile byte[] _liveZones;   // last colours sent, one triple per segment, for the settings preview
         private volatile bool _previewWanted; // the settings window is open
         private SettingsForm _settings;
+        // Colour calibration window. While it is open the stream sends this colour (0xRRGGBB) to every
+        // segment, uncorrected; -1 = closed.
+        private volatile int _calibRgb = -1;
+        private ColourCalibrationForm _calibForm;
+        private bool _toolStop, _toolPowerOff, _toolLightsOff;   // what to put back when a calibration window closes
+        // Fix colours window. While it is open the stream hands it every frame, can hold the picture
+        // still, and uses the fixes being tried in place of the saved ones.
+        private ColourFixForm _fixForm;
+        private volatile bool _fixWanted;
+        private volatile byte[] _fixHeld;      // per segment: the picture colours to hold; null = live
+        private volatile int[] _fixTrial;      // the window's fixes, not saved yet; null = the config's
+        private volatile LiveFrame _liveFrame;
+        private string _fixMode;               // the mode to go back to when it closes
         private bool _exiting;
         private readonly System.Windows.Forms.Timer _saveTimer;   // writes config.ini a moment after the last change
         private int _iconFails;        // tray icon frames skipped because GDI+ could not build them
@@ -185,6 +214,8 @@ namespace ScreenAura
             open.Font = new Font(open.Font, FontStyle.Bold);   // the double-click action
             menu.Items.Add(open);
             menu.Items.Add(_toggleItem);
+            _powerItem = new ToolStripMenuItem("Turn lights off", null, (s, e) => TogglePower());
+            menu.Items.Add(_powerItem);
             var modeMenu = new ToolStripMenuItem("Mode");
             for (int i = 0; i < Config.Modes.Length; i++)
             {
@@ -203,7 +234,9 @@ namespace ScreenAura
             menu.Items.Add("Kill Govee Desktop", null, (s, e) => KillGoveeDesktopNow());
             _testItem = new ToolStripMenuItem("Test segments", null, (s, e) => ToggleSegmentTest());
             menu.Items.Add(_testItem);
-            menu.Items.Add("Calibrate colours", null, (s, e) => Calibrate());
+            menu.Items.Add("Calibrate colours", null, (s, e) => ShowColourCalibration());
+            menu.Items.Add("Fix colours on a scene", null, (s, e) => ShowColourFix());
+            menu.Items.Add("Calibrate with phone camera", null, (s, e) => Calibrate());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => ExitApp());
 
@@ -247,6 +280,171 @@ namespace ScreenAura
             CancelRetry();
             if (_running) Stop();
             else Start();
+        }
+
+        // ---- lights on / off ----
+
+        internal bool LightsOff => _cfg.LightsOff;
+        private string IdleStatus => _cfg.LightsOff ? "Lights off" : "Stopped";
+
+        internal void TogglePower()
+        {
+            if (!_cfg.LightsOff) { TurnLightsOff(); return; }
+            CancelRetry();
+            Start();   // a start by hand turns the lights on
+        }
+
+        // Turn lights off: stop streaming and power the strip down. Stop only hands the strip back to
+        // its own last light; this leaves it dark, and it stays dark across lock, sleep and a restart
+        // of the app, until Turn lights on or Start.
+        internal void TurnLightsOff()
+        {
+            CancelRetry();
+            CloseColourTools();
+            _pausedByLock = _pausedBySleep = _pausedByDisplay = false;
+            Stop();
+            _cfg.LightsOff = true;
+            SaveCfg();
+            try
+            {
+                if (string.IsNullOrEmpty(_lastIp)) _lastIp = ResolveDeviceIp();   // not streamed since the app started
+            }
+            catch (Exception ex) { Log.Write("Lights off: " + ex.Message); }
+            if (string.IsNullOrEmpty(_lastIp)) Notify("Lights off: no Govee device found, so the strip was not switched off.", ToolTipIcon.Warning);
+            else
+            {
+                PowerOff();
+                Log.Write("Lights off");
+            }
+            SetStatus(IdleStatus);
+        }
+
+        // ---- manual colour calibration (ColourCalibrationForm) ----
+
+        // Opens the calibration window. While it is open the stream keeps running, but every segment
+        // is sent the colour being set, as it is. A strip that was not streaming is started for it,
+        // and put back as it was when the window closes.
+        internal void ShowColourCalibration()
+        {
+            if (_exiting) return;
+            if (_calibForm != null) { _calibForm.Activate(); return; }
+            CloseColourTools();
+            if (!StartForTool()) return;
+            _calibForm = new ColourCalibrationForm(this, _cfg, _iconApp);
+            _calibForm.FormClosed += (s, e) =>
+            {
+                _calibForm = null;
+                _calibRgb = -1;
+                EndTool();
+            };
+            _calibForm.Show();
+        }
+
+        // A calibration window needs the strip streaming. Starts it when it is not, and notes what
+        // EndTool() has to put back. False when the strip could not be started (Start() said why).
+        private bool StartForTool()
+        {
+            if (_testTimer != null) EndSegmentTest(false);
+            CancelRetry();
+            _toolStop = !_running;
+            _toolLightsOff = _cfg.LightsOff;
+            _toolPowerOff = false;
+            if (_running) return true;
+            string ip = !string.IsNullOrEmpty(_lastIp) ? _lastIp : (_cfg.DeviceIp ?? "").Trim();
+            _toolPowerOff = _toolLightsOff || (ip.Length > 0 && StripIsOff(ip));
+            Start();
+            if (_running) return true;
+            if (_toolLightsOff) { _cfg.LightsOff = true; SaveCfg(); SetStatus(IdleStatus); }
+            return false;
+        }
+
+        private void EndTool()
+        {
+            if (_exiting) return;
+            if (_toolStop && _running)
+            {
+                Stop();
+                if (_toolPowerOff) PowerOff();
+            }
+            if (_toolLightsOff && !_running) { _cfg.LightsOff = true; SaveCfg(); SetStatus(IdleStatus); }
+        }
+
+        private void CloseColourTools()
+        {
+            _calibForm?.Close();
+            _fixForm?.Close();
+        }
+
+        // ---- colour fixes learned on a scene (ColourFixForm, ColourFix) ----
+
+        // Opens the Fix colours window. It works on the screen's picture, so the lights follow the
+        // screen while it is open, whatever the mode was.
+        internal void ShowColourFix()
+        {
+            if (_exiting) return;
+            if (_fixForm != null) { _fixForm.Activate(); return; }
+            CloseColourTools();
+            if (!StartForTool()) return;
+            _fixMode = _cfg.ModeKey;
+            if (_fixMode != "screen") SetMode("screen");
+            _fixWanted = true;
+            _fixForm = new ColourFixForm(this, _cfg, _iconApp);
+            _fixForm.FormClosed += (s, e) =>
+            {
+                _fixForm = null;
+                _fixWanted = false;
+                _fixHeld = null;
+                _fixTrial = null;
+                _liveFrame = null;
+                _tuningDirty = true;   // back to the saved fixes
+                if (_fixMode != "screen" && !_exiting) SetMode(_fixMode);
+                EndTool();
+            };
+            _fixForm.Show();
+        }
+
+        internal LiveFrame Live => _running ? _liveFrame : null;
+
+        // Holds the picture still at these colours (one R,G,B per segment); null = follow the screen again.
+        internal void HoldPicture(byte[] picture) => _fixHeld = picture;
+
+        // The window's fixes, tried on the strip before they are saved.
+        internal void TryColourFixes(int[] fixes) { _fixTrial = fixes; _tuningDirty = true; }
+
+        internal void SaveColourFixes(int[] fixes)
+        {
+            _cfg.ColourFixes = (int[])fixes.Clone();
+            _fixTrial = null;
+            Log.Write("Colour fixes saved: " + ColourFix.Count(fixes));
+            ApplyTuning();
+        }
+
+        // The colour the calibration window is setting: the stream sends it to every segment.
+        internal void ShowCalibrationColour(int r, int g, int b) => _calibRgb = (r << 16) | (g << 8) | b;
+
+        // The calibration window's Save: the seven colours, R,G,B each (see ColourMap).
+        internal void SaveColourCalibration(int[] map)
+        {
+            _cfg.ColourCal = (int[])map.Clone();
+            if (_cfg.CcmIsIdentity) Log.Write("Manual colour calibration saved");
+            else
+            {
+                // The matrix was fitted on the strip's colours as they were: on top of the new ones it is wrong.
+                Log.Write("Manual colour calibration saved; phone-camera matrix cleared, it was Ccm=" +
+                          string.Join(",", Array.ConvertAll(_cfg.Ccm, x => x.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture))));
+                _cfg.Ccm = new double[] { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+            }
+            ApplyTuning();
+        }
+
+        // True when the strip answers that it is powered off. No answer counts as on.
+        private bool StripIsOff(string ip)
+        {
+            try
+            {
+                using (var c = new GoveeClient(ip, _cfg.StretchToFit)) return c.IsOn(500) == false;
+            }
+            catch { return false; }
         }
 
         // ---- settings window ----
@@ -450,7 +648,7 @@ namespace ScreenAura
             {
                 _cfg.StreamEvenIfGoveeDesktop = on;
                 SaveCfg();
-                if (on && !_running) Start(); // opted in -> start now
+                if (on && !_running) Start(auto: true); // opted in -> start now (not when the lights were turned off)
             }));
             settings.DropDownItems.Add(Tickbox("Kill Govee Desktop on start", _cfg.KillGoveeDesktop,
                 on => { _cfg.KillGoveeDesktop = on; SaveCfg(); }));
@@ -685,6 +883,14 @@ namespace ScreenAura
         private void Start(bool auto = false, bool quiet = false)
         {
             if (_running) return;
+            if (_cfg.LightsOff)
+            {
+                // Turned off in the app: only a start by hand turns the lights on again.
+                if (auto) { SetStatus(IdleStatus); return; }
+                _cfg.LightsOff = false;
+                SaveCfg();
+                Log.Write("Lights on");
+            }
             if (_testTimer != null) EndSegmentTest(false, restore: false);
 
             if (_cfg.KillGoveeDesktop) KillGoveeDesktop();
@@ -709,7 +915,7 @@ namespace ScreenAura
                 _layout = new Layout(_cfg, Log.Write);
                 Log.Write("Layout: " + _layout.Summary);
                 _client = new GoveeClient(ip, _cfg.StretchToFit);
-                _client.SetGain(_cfg);
+                _client.SetTrim(_cfg);
                 if (_cfg.ModeKey == "screen")
                 {
                     _capture = ScreenCapture.Create(_cfg);
@@ -718,7 +924,8 @@ namespace ScreenAura
                 _client.Activate(_cfg.Brightness);
 
                 _running = true;
-                _worker = new Thread(Loop) { IsBackground = true, Name = "govee-stream" };
+                int run = ++_run;
+                _worker = new Thread(() => Loop(run)) { IsBackground = true, Name = "govee-stream" };
                 _worker.Start();
                 _animTimer.Start();
 
@@ -791,8 +998,9 @@ namespace ScreenAura
             _client = null;
             _capture = null;
             _liveZones = null;
+            _liveFrame = null;
 
-            SetStatus("Stopped");   // resets _tray.Icon to _iconOff, so the anim frame is safe to free
+            SetStatus(IdleStatus);   // resets _tray.Icon to _iconOff, so the anim frame is safe to free
             _animIcon?.Dispose();
             _animIcon = null;
         }
@@ -819,8 +1027,12 @@ namespace ScreenAura
             }
         }
 
-        private void Loop()
+        private void Loop(int run)
         {
+            // Stop() waits half a second for this thread. When it is still in a longer wait, a new start
+            // may already be running by the time it wakes: then it must end, not stream alongside.
+            bool Live() => _running && _run == run;
+
             // Everything here follows the config and is redone live when the settings window changes
             // it: Retune() for the cheap values, Rebuild() for the segment layout and the capture.
             Layout layout = null;
@@ -851,6 +1063,15 @@ namespace ScreenAura
             double s = 0, cut = 0, glow = 0, sat = 1, dark = 0;
             bool adaptive = false;
             double[] m = null;   // 3x3 colour correction, applied after gamma
+            int[] map = null;    // manual colour calibration (ColourMap); null = none
+            ColourFix fix = null;   // fixes learned on scenes; null = none
+            byte[] sent = null;  // screen mode: what goes to the strip, one triple per segment (outRgb through fix and map)
+            byte[] grid = null;  // the screen as last read for the Fix colours window (ScreenCapture.Detail)
+            var grids = new byte[2][];   // filled in turn: the window may still be copying the one before
+            int gridW = 0, gridH = 0, gridId = 0;
+            long gridDue = 0;
+            byte[] gridPicture = null;
+            double[] gridArea = null;
             int frameMs = 33;
             var lut = new double[257];   // saturation + perceptual gamma LUT (0-255 -> gamma-corrected), read with interpolation: dark fades do not step
             int timed = 0;        // frames timed so far, to report a capture too slow for Fps
@@ -869,6 +1090,8 @@ namespace ScreenAura
                 glow = _cfg.MinGlow;
                 dark = _cfg.DarkCutoff;
                 m = _cfg.Ccm;
+                map = ColourMap.IsIdentity(_cfg.ColourCal) ? null : _cfg.ColourCal;
+                fix = ColourFix.Build(_fixTrial ?? _cfg.ColourFixes, Plain, Wanted);   // after everything they use
                 frameMs = Math.Max(1, 1000 / _cfg.Fps);
                 if (!_cfg.BlackBars) { bars = null; pic = wholeScreen; }
                 else if (bars == null || barsThreshold != _cfg.BlackBarThreshold)
@@ -877,7 +1100,7 @@ namespace ScreenAura
                     bars = new BlackBars(barsThreshold);
                     pic = bars.Picture;
                 }
-                _client?.SetGain(_cfg);
+                _client?.SetTrim(_cfg);
                 PlaceZones();
             }
             void Rebuild(bool first)
@@ -893,6 +1116,8 @@ namespace ScreenAura
                     if (!_running) { _capture = null; fresh?.Dispose(); return; }   // Stop() ran meanwhile
                     if (fresh != null) Log.Write("Capture: " + fresh.Description);
                     bars = null;   // new grid: detect the bars afresh
+                    grid = grids[0] = grids[1] = null;
+                    gridDue = 0;
                     timed = 0;
                     workMs = 0;
                 }
@@ -907,7 +1132,8 @@ namespace ScreenAura
                 pn = layout.PacketCount;
                 cur = new byte[n * 3];
                 outRgb = new byte[n * 3];
-                packet = pn == n ? outRgb : new byte[pn * 3];   // fewer colours than zones: neighbours are merged
+                sent = new byte[n * 3];
+                packet = new byte[pn * 3];   // fewer colours than zones: neighbours are merged
                 ema = new double[n * 3];
                 primed = false;
                 rects = new double[n][];
@@ -923,6 +1149,41 @@ namespace ScreenAura
                 int i = (int)v;
                 return lut[i] + (lut[i + 1] - lut[i]) * (v - i);
             }
+            // Screen mode's colour steps: a segment's picture colour (0-255) -> the colour for the
+            // strip before the calibration (0-255).
+            void Tuned(double r, double g, double b, out double x, out double y, out double z)
+            {
+                if (dark > 0) DarkCut(ref r, ref g, ref b, dark);   // on the picture's own brightness, before any boost
+                if (sat != 1.0)
+                {
+                    double gray = 0.299 * r + 0.587 * g + 0.114 * b;
+                    r = gray + (r - gray) * sat;
+                    g = gray + (g - gray) * sat;
+                    b = gray + (b - gray) * sat;
+                }
+                double pr = Tone(r), pg = Tone(g), pb = Tone(b);
+                if (glow > 0) Glow(ref pr, ref pg, ref pb, glow);   // before the colour matrix, so the lift comes out as corrected white
+                x = Limit(m[0] * pr + m[1] * pg + m[2] * pb);
+                y = Limit(m[3] * pr + m[4] * pg + m[5] * pb);
+                z = Limit(m[6] * pr + m[7] * pg + m[8] * pb);
+            }
+            // The same with its level: what the fixes start from.
+            void Plain(double r, double g, double b, out double x, out double y, out double z, out double level)
+            {
+                Tuned(r, g, b, out x, out y, out z);
+                level = Math.Max(x, Math.Max(y, z));
+            }
+            // The colour, before the calibration, that shows a colour a fix asks for, r, g, b as the
+            // screen shows it: the gamma and the colour matrix, but no saturation boost, dark cut-off
+            // or glow. Those shape the picture's colours; this one was picked as it is to look.
+            void Wanted(double r, double g, double b, out double x, out double y, out double z, out double level)
+            {
+                double pr = Tone(r), pg = Tone(g), pb = Tone(b);
+                x = Limit(m[0] * pr + m[1] * pg + m[2] * pb);
+                y = Limit(m[3] * pr + m[4] * pg + m[5] * pb);
+                z = Limit(m[6] * pr + m[7] * pg + m[8] * pb);
+                level = Math.Max(x, Math.Max(y, z));
+            }
             _layoutDirty = _captureDirty = _tuningDirty = false;
             Rebuild(true);
 
@@ -935,10 +1196,10 @@ namespace ScreenAura
                 // then stays dark while frames stream into it. Ask the strip and re-send until it is on.
                 try
                 {
-                    for (int i = 0; i < 20 && _running; i++)
+                    for (int i = 0; i < 20 && Live(); i++)
                     {
                         Thread.Sleep(1500);   // the strip reports "on" a moment after turn:1
-                        if (!_running) break;   // Stop() during the wait: no client, strip must stay off
+                        if (!Live()) break;   // Stop() during the wait: no client, strip must stay off
                         var on = _client.IsOn();
                         if (on == true) break;
                         if (on == null)
@@ -951,10 +1212,10 @@ namespace ScreenAura
                     }
                     // A stream-on sent while the strip still boots is dropped: the strip reports
                     // onOff:1 but stays dark. Arm stream mode again, now that the strip is up.
-                    if (_running) _client.Activate(_cfg.Brightness);
+                    if (Live()) _client.Activate(_cfg.Brightness);
                 }
                 catch (Exception ex) { Log.Write("Power check: " + ex.Message); }
-                while (_running)
+                while (Live())
                 {
                     sw.Restart();
                     try
@@ -964,48 +1225,112 @@ namespace ScreenAura
                         else if (_tuningDirty) { _tuningDirty = false; Retune(); }
 
                         double frameAt = clock.Elapsed.TotalSeconds;
-                        if (show != null) show.Frame(outRgb, frameAt - lastFrameAt);   // music, colour, rainbow
+                        byte[] send = outRgb;   // what goes out: screen mode sends `sent`, already calibrated
+                        int calib = _calibRgb;
+                        bool raw = calib >= 0;
+                        if (calib >= 0)
+                        {
+                            // Colour calibration window: every segment shows the colour being set, as it is.
+                            for (int o = 0; o < outRgb.Length; o += 3)
+                            {
+                                outRgb[o] = (byte)(calib >> 16);
+                                outRgb[o + 1] = (byte)(calib >> 8);
+                                outRgb[o + 2] = (byte)calib;
+                            }
+                            primed = false;   // back in screen mode, start from the picture, not from before
+                        }
+                        else if (show != null)
+                        {
+                            show.Frame(outRgb, frameAt - lastFrameAt);   // music, colour, rainbow
+                            if (_fixWanted) _liveFrame = null;
+                        }
                         else
                         {
-                            _capture.Capture();
-                            if (bars != null && bars.Update(_capture.Bits, _capture.GridWidth, _capture.GridHeight, clock.ElapsedMilliseconds))
+                            byte[] held = _fixHeld;
+                            if (held != null && held.Length == ema.Length)
                             {
-                                PlaceZones();
-                                barLogDue = true;
+                                // Fix colours window: the picture is held still.
+                                for (int i = 0; i < held.Length; i++) ema[i] = held[i];
+                                primed = true;
                             }
-                            if (barLogDue && clock.ElapsedMilliseconds - barLogAt >= 30000)   // at most two lines a minute
+                            else
                             {
-                                barLogDue = false;
-                                barLogAt = clock.ElapsedMilliseconds;
-                                Log.Write("Black bars: top/bottom " + Math.Round(pic[1] * 100) + "%, left/right " + Math.Round(pic[0] * 100) + "% of the screen");
-                            }
-                            for (int z = 0; z < n; z++)
-                            {
-                                var q = rects[z];
-                                _capture.AverageRegion(q[0], q[1], q[2], q[3], cur, z * 3);
-                            }
+                                held = null;
+                                _capture.Capture();
+                                if (bars != null && bars.Update(_capture.Bits, _capture.GridWidth, _capture.GridHeight, clock.ElapsedMilliseconds))
+                                {
+                                    PlaceZones();
+                                    barLogDue = true;
+                                }
+                                if (barLogDue && clock.ElapsedMilliseconds - barLogAt >= 30000)   // at most two lines a minute
+                                {
+                                    barLogDue = false;
+                                    barLogAt = clock.ElapsedMilliseconds;
+                                    Log.Write("Black bars: top/bottom " + Math.Round(pic[1] * 100) + "%, left/right " + Math.Round(pic[0] * 100) + "% of the screen");
+                                }
+                                for (int z = 0; z < n; z++)
+                                {
+                                    var q = rects[z];
+                                    _capture.AverageRegion(q[0], q[1], q[2], q[3], cur, z * 3);
+                                }
 
-                            if (primed) Smooth(ema, cur, s, adaptive, cut);
-                            else for (int i = 0; i < cur.Length; i++) ema[i] = cur[i];
-                            primed = true;
+                                if (primed) Smooth(ema, cur, s, adaptive, cut);
+                                else for (int i = 0; i < cur.Length; i++) ema[i] = cur[i];
+                                primed = true;
+                            }
 
                             for (int z = 0; z < n; z++)
                             {
                                 int o = z * 3;
-                                double r = ema[o], g = ema[o + 1], b = ema[o + 2];
-                                if (dark > 0) DarkCut(ref r, ref g, ref b, dark);   // on the picture's own brightness, before any boost
-                                if (sat != 1.0)
+                                Tuned(ema[o], ema[o + 1], ema[o + 2], out double tr, out double tg, out double tb);
+                                outRgb[o] = Clamp(tr);
+                                outRgb[o + 1] = Clamp(tg);
+                                outRgb[o + 2] = Clamp(tb);
+                                // Fixes change the colour, the calibration then turns it into what the strip needs.
+                                if (fix != null) fix.Apply(ema[o], ema[o + 1], ema[o + 2], Math.Max(tr, Math.Max(tg, tb)), ref tr, ref tg, ref tb);
+                                if (map != null) ColourMap.Apply(map, tr, tg, tb, out tr, out tg, out tb);
+                                sent[o] = Clamp(tr);
+                                sent[o + 1] = Clamp(tg);
+                                sent[o + 2] = Clamp(tb);
+                            }
+                            send = sent;
+                            raw = true;   // calibrated here, on the unrounded colour: the client adds the gains only
+
+                            if (_fixWanted)
+                            {
+                                long now = clock.ElapsedMilliseconds;
+                                if (held == null && now >= gridDue)
                                 {
-                                    double gray = 0.299 * r + 0.587 * g + 0.114 * b;
-                                    r = gray + (r - gray) * sat;
-                                    g = gray + (g - gray) * sat;
-                                    b = gray + (b - gray) * sat;
+                                    // The picture for the window: up to ten times a second, less often
+                                    // when reading it is slow, so the strip keeps its frame rate.
+                                    double before = clock.Elapsed.TotalMilliseconds;
+                                    int slot = gridId & 1;
+                                    if (_capture.Detail(ref grids[slot], out int dw, out int dh))
+                                    {
+                                        grid = grids[slot];
+                                        gridW = dw;
+                                        gridH = dh;
+                                        gridId++;
+                                        gridPicture = (byte[])cur.Clone();
+                                        gridArea = (double[])pic.Clone();
+                                    }
+                                    gridDue = now + Math.Max(100, (long)(4 * (clock.Elapsed.TotalMilliseconds - before)));
                                 }
-                                double pr = Tone(r), pg = Tone(g), pb = Tone(b);
-                                if (glow > 0) Glow(ref pr, ref pg, ref pb, glow);   // before the colour matrix, so the lift comes out as corrected white
-                                outRgb[o] = Clamp(m[0] * pr + m[1] * pg + m[2] * pb);
-                                outRgb[o + 1] = Clamp(m[3] * pr + m[4] * pg + m[5] * pb);
-                                outRgb[o + 2] = Clamp(m[6] * pr + m[7] * pg + m[8] * pb);
+                                var picture = new byte[ema.Length];
+                                for (int i = 0; i < picture.Length; i++) picture[i] = Clamp(ema[i]);
+                                _liveFrame = new LiveFrame
+                                {
+                                    Picture = picture, Sent = (byte[])sent.Clone(),
+                                    Grid = grid, GridWidth = gridW, GridHeight = gridH, GridId = gridId, GridPicture = gridPicture, Area = gridArea,
+                                };
+                            }
+                            else if (grid != null)
+                            {
+                                // The window closed: its picture, 8 MB a buffer at 1920x1080, is not kept.
+                                grid = grids[0] = grids[1] = null;
+                                gridPicture = null;
+                                gridDue = 0;
+                                _capture.DropDetail();
                             }
                         }
                         lastFrameAt = frameAt;
@@ -1015,8 +1340,8 @@ namespace ScreenAura
                         _liveRgb = (int)((ar / n) << 16 | (ag / n) << 8 | (ab / n));   // for the tray anim
                         if (_previewWanted) _liveZones = (byte[])outRgb.Clone();
 
-                        layout.ToPacket(outRgb, packet);
-                        _client.SendColors(packet, pn);
+                        layout.ToPacket(send, packet);
+                        _client.SendColors(packet, pn, raw);
                         fails = 0;
                     }
                     catch (Exception ex)
@@ -1065,6 +1390,7 @@ namespace ScreenAura
         }
 
         private static byte Clamp(double v) => v <= 0 ? (byte)0 : (v >= 254.5 ? (byte)255 : (byte)(v + 0.5));
+        private static double Limit(double v) => v <= 0 ? 0 : (v >= 255 ? 255 : v);
 
         // Tray -> Test segments: lights one segment at a time in white, 1 second each, in strip order.
         // The tray tooltip names the segment and where the layout puts it; a white marker on the
@@ -1072,6 +1398,7 @@ namespace ScreenAura
         internal void ToggleSegmentTest()
         {
             if (_testTimer != null) { EndSegmentTest(false); return; }
+            CloseColourTools();
             CancelRetry();
             bool was = _running;
             if (was) Stop();
@@ -1102,7 +1429,7 @@ namespace ScreenAura
             {
                 _testLayout = new Layout(_cfg, Log.Write);
                 _testClient = new GoveeClient(ip, _cfg.StretchToFit);
-                _testClient.SetGain(_cfg);   // white shows with the channel gains, so they can be judged by eye
+                _testClient.SetTrim(_cfg);   // white shows with the calibration and the channel gains, so they can be judged by eye
                 _testClient.Activate(_cfg.Brightness);
             }
             catch (Exception ex)
@@ -1186,7 +1513,7 @@ namespace ScreenAura
             _testClient.Dispose();
             _testClient = null;
             _testItem.Text = "Test segments";
-            SetStatus("Stopped");
+            SetStatus(IdleStatus);
             Log.Write("Segment test " + (completed ? "finished" : "stopped"));
 
             // The stream protocol has no acknowledgement: only the person watching knows whether
@@ -1223,6 +1550,7 @@ namespace ScreenAura
                 Notify("Set DeviceIp in config.ini before calibrating.", ToolTipIcon.Error);
                 return;
             }
+            CloseColourTools();
             bool was = _running;
             Stop();
             try
@@ -1237,15 +1565,22 @@ namespace ScreenAura
                 Notify("Calibration failed: " + ex.Message, ToolTipIcon.Error);
             }
             if (was) Start();
+            else if (_cfg.LightsOff)   // the calibration lit the strip: the lights were turned off, so off again
+            {
+                if (string.IsNullOrEmpty(_lastIp)) _lastIp = _cfg.DeviceIp.Trim();
+                PowerOff();
+            }
         }
 
         internal void ReloadConfig()
         {
+            CloseColourTools();   // it edits the config that is about to be replaced
             bool was = _running;
             if (was) Stop();
             _saveTimer.Stop();   // a pending save would write the old values over the edited file
             _cfg = Config.Load();
             if (was) Start();
+            else SetStatus(IdleStatus);
             Notify("Config reloaded", ToolTipIcon.Info);
             if (_settings != null && !_settings.IsDisposed)   // the window shows the old values: reopen it
             {
@@ -1278,7 +1613,7 @@ namespace ScreenAura
             Stop();
             _cfg.DeviceIp = "";
             _cfg.Save();
-            Start();
+            Start(auto: _cfg.LightsOff);   // lights turned off: they stay off, the strip is looked up at the next start
         }
 
         private void SetStatus(string text)
@@ -1287,6 +1622,7 @@ namespace ScreenAura
             {
                 _statusItem.Text = text;
                 _toggleItem.Text = _running ? "Stop" : "Start";
+                _powerItem.Text = _cfg.LightsOff ? "Turn lights on" : "Turn lights off";
                 if (!_running) _tray.Icon = _iconOff;   // while running, _animTimer drives the icon
                 _tray.Text = (AppInfo.Name + " - " + text).Substring(0, Math.Min(63, (AppInfo.Name + " - " + text).Length));
             }
@@ -1327,6 +1663,7 @@ namespace ScreenAura
 
         internal void ExitApp()
         {
+            CloseColourTools();   // each puts the strip back as it was before it opened
             SystemEvents.SessionSwitch -= OnSessionSwitch;
             SystemEvents.PowerModeChanged -= OnPowerModeChanged;
             _display.Dispose();

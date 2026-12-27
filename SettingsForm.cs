@@ -20,11 +20,14 @@ namespace ScreenAura
         private readonly Label _status = new Label { AutoSize = true, Margin = new Padding(4, 9, 12, 0) };
         private readonly Label _sum = new Label { AutoSize = true, Margin = new Padding(0, 4, 0, 4) };
         private readonly Button _toggle = new Button { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(80, 0), Padding = new Padding(6, 1, 6, 1) };
+        private readonly Button _power = new Button { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(110, 0), Padding = new Padding(6, 1, 6, 1) };
         private readonly Button _test = new Button { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, MinimumSize = new Size(140, 0), Padding = new Padding(6, 1, 6, 1) };
         private readonly Preview _preview;
         private readonly ComboBox _model;   // supported strips; picking one fills in the segment counts
         private ComboBox _mode;     // what drives the lights
         private bool _modeSync;     // the mode list is being set to match the config, not picked by the user
+        private ComboBox _screen;   // the display that is captured
+        private bool _screenSync;   // likewise: the Fix colours window can change it too
         private bool _modelSync;   // the model list is being set to match the numbers, not picked by the user
         private readonly System.Collections.Generic.List<Action> _menuRefresh = new System.Collections.Generic.List<Action>();   // sets ticks and labels as a menu opens
 
@@ -45,7 +48,7 @@ namespace ScreenAura
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
             // A control measures itself with its own font the moment it is created, before it has a
             // parent to inherit from. Hand every control the window font up front (see Styled).
-            foreach (Control c in new Control[] { _status, _sum, _toggle, _test }) c.Font = Font;
+            foreach (Control c in new Control[] { _status, _sum, _toggle, _power, _test }) c.Font = Font;
 
             var root = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(6) };
             var left = Column();
@@ -85,7 +88,7 @@ namespace ScreenAura
                 "How fast the rainbow travels around the screen.");
 
             // ---- colour ----
-            t = Group(left, "Screen colour");   // Screen mode only, except the three gains, which apply in every mode
+            t = Group(left, "Screen colour");   // Screen mode only, except the three gains, which apply in every mode (as does Calibrate colours)
             Slider(t, "Saturation", 0, 3, 0.05, "0.00", () => _cfg.Saturation, v => _cfg.Saturation = v, _app.ApplyTuning,
                 "Colour strength. 1 = as on screen, 2 = vivid, 3 = everything neon.");
             Slider(t, "Gamma", 0.6, 4, 0.05, "0.00", () => _cfg.Gamma, v => _cfg.Gamma = v, _app.ApplyTuning,
@@ -160,8 +163,9 @@ namespace ScreenAura
                 keys[i] = i.ToString();
                 names[i] = i + ": " + screens[i].Bounds.Width + "x" + screens[i].Bounds.Height + (screens[i].Primary ? " (primary)" : "");
             }
-            Choice(t, "Screen", keys, names, () => Math.Min(_cfg.MonitorIndex, screens.Length - 1).ToString(),
-                v => _cfg.MonitorIndex = int.Parse(v), _app.ApplyCapture, "The display whose picture drives the strip.");
+            _screen = Choice(t, "Screen", keys, names, () => Math.Min(_cfg.MonitorIndex, screens.Length - 1).ToString(),
+                v => { if (!_screenSync) _cfg.MonitorIndex = int.Parse(v); }, () => { if (!_screenSync) _app.ApplyCapture(); },
+                "The display whose picture drives the strip.");
             Choice(t, "Method", new[] { "gdi", "dxgi" }, new[] { "GDI (slow at 4K)", "DXGI (fast, HDR, games)" },
                 () => (_cfg.CaptureMode ?? "").Trim().ToLowerInvariant() == "dxgi" ? "dxgi" : "gdi", v => _cfg.CaptureMode = v, _app.ApplyCapture, null);
             Number(t, "HDR white (nits)", 0, 2000, () => _cfg.HdrPaperWhiteNits, v => _cfg.HdrPaperWhiteNits = v, _app.ApplyCapture,
@@ -174,10 +178,19 @@ namespace ScreenAura
 
             var buttons = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, 2, 0, 2) };
             _toggle.Click += (s, e) => _app.Toggle();
+            _power.Click += (s, e) => _app.TogglePower();
             _test.Click += (s, e) => _app.ToggleSegmentTest();
+            _tips.SetToolTip(_toggle, "Stop: the strip goes back to its own last light. Start: the lights follow the mode again.");
+            _tips.SetToolTip(_power, "Switches the strip itself off, or on again. Off stays off, also after a restart of the app, until you turn the lights on.");
+            var calibrate = Push("Calibrate colours", _app.ShowColourCalibration);
+            _tips.SetToolTip(calibrate, "Set by eye what the strip is sent for white, red, green, blue, yellow, cyan and magenta, so its light matches the screen.");
             buttons.Controls.Add(_toggle);
+            buttons.Controls.Add(_power);
             buttons.Controls.Add(_test);
-            buttons.Controls.Add(Push("Calibrate colours", _app.Calibrate));
+            buttons.Controls.Add(calibrate);
+            var fixScene = Push("Fix a scene", _app.ShowColourFix);
+            _tips.SetToolTip(fixScene, "Hold a scene where the lights look wrong and correct the segments one by one. The app learns from each fix and applies it to colours like it.");
+            buttons.Controls.Add(fixScene);
             buttons.Controls.Add(_status);
             root.Controls.Add(buttons, 0, 2);
             root.SetColumnSpan(buttons, 2);
@@ -216,6 +229,8 @@ namespace ScreenAura
             var file = TopMenu(bar, "&File");
             var toggle = Item(file, "", _app.Toggle);
             _menuRefresh.Add(() => toggle.Text = _app.Running ? "&Stop streaming" : "&Start streaming");
+            var power = Item(file, "", _app.TogglePower);
+            _menuRefresh.Add(() => power.Text = _app.LightsOff ? "Turn lights o&n" : "Turn lights o&ff");
             file.DropDownItems.Add(new ToolStripSeparator());
             Item(file, "&Reload config.ini", () => Later(_app.ReloadConfig));   // reopens this window: let the click finish first
             Item(file, "&Open config.ini", _app.OpenConfig);
@@ -243,7 +258,9 @@ namespace ScreenAura
             strip.DropDownItems.Add(new ToolStripSeparator());
             var test = Item(strip, "", _app.ToggleSegmentTest);
             _menuRefresh.Add(() => test.Text = _app.Testing ? "Stop segment &test" : "&Test segments");
-            Item(strip, "&Calibrate colours...", _app.Calibrate);
+            Item(strip, "&Calibrate colours...", _app.ShowColourCalibration);
+            Item(strip, "Fix colours on a &scene...", _app.ShowColourFix);
+            Item(strip, "Calibrate with &phone camera...", _app.Calibrate);
             Item(strip, "&Find the strip again", _app.Rediscover);
             strip.DropDownItems.Add(new ToolStripSeparator());
             Item(strip, "&Kill Govee Desktop", _app.KillGoveeDesktopNow);
@@ -344,6 +361,7 @@ namespace ScreenAura
         private void Refresh10Hz()
         {
             _toggle.Text = _app.Running ? "Stop" : "Start";
+            _power.Text = _app.LightsOff ? "Turn lights on" : "Turn lights off";
             _test.Text = _app.Testing ? "Stop segment test" : "Test segments";
             _status.Text = _app.StatusText;
             int sum = _cfg.SegmentsTop + _cfg.SegmentsRight + _cfg.SegmentsBottom + _cfg.SegmentsLeft;
@@ -358,6 +376,13 @@ namespace ScreenAura
                 _modeSync = true;
                 _mode.SelectedIndex = modeAt;
                 _modeSync = false;
+            }
+            int screenAt = Math.Min(_cfg.MonitorIndex, _screen.Items.Count - 1);
+            if (!_screen.DroppedDown && _screen.SelectedIndex != screenAt)
+            {
+                _screenSync = true;
+                _screen.SelectedIndex = screenAt;
+                _screenSync = false;
             }
             // Keep the model list in step with the numbers, however they were changed.
             int model = AppInfo.IndexMatching(_cfg);
@@ -497,21 +522,12 @@ namespace ScreenAura
 
                 byte[] zones = _app.LiveZones;
                 bool live = zones != null && zones.Length == layout.Count * 3;
-                var full = new[] { 0.0, 0.0, 1.0, 1.0 };
                 var r = new double[4];
                 using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 using (var edge = new Pen(Color.FromArgb(20, 20, 24)))
                     for (int k = 0; k < layout.Count; k++)
                     {
-                        layout.Rect(k, full, _cfg.EdgeDepth, aspect, r);
-                        if (layout.Side(k) == ScreenAura.Layout.Left || layout.Side(k) == ScreenAura.Layout.Right)
-                        {
-                            // The real zones overlap in the corners. Draw the side ones between the
-                            // top and bottom bands, so no number hides under another.
-                            double band = Math.Min(0.5, _cfg.EdgeDepth);
-                            r[1] = Math.Max(r[1], band);
-                            r[3] = Math.Max(r[1], Math.Min(r[3], 1 - band));
-                        }
+                        layout.Diagram(k, _cfg.EdgeDepth, aspect, r);   // the side segments fit between the top and bottom bands
                         var box = RectangleF.FromLTRB(x0 + (float)r[0] * w, y0 + (float)r[1] * h, x0 + (float)r[2] * w, y0 + (float)r[3] * h);
                         Color c = live ? Shown(zones[k * 3], zones[k * 3 + 1], zones[k * 3 + 2]) : Color.FromArgb(84, 84, 94);
                         using (var fill = new SolidBrush(c)) g.FillRectangle(fill, box);
