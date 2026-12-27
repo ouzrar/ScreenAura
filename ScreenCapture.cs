@@ -28,6 +28,17 @@ namespace ScreenAura
         // Grabs the current monitor contents into the grid buffer.
         public abstract void Capture();
 
+        // The grid is far too coarse to look at. Detail() gives the same monitor as a picture sharp
+        // enough to recognise a scene and to pick colours from (the Fix colours window): at least
+        // DetailWidth x DetailHeight where the monitor has that many pixels. It fills `bits` (BGRA,
+        // top row first; made anew when its size does not fit) and returns true, or returns false
+        // when there is no picture to give right now. Same thread as Capture().
+        public const int DetailWidth = 1280, DetailHeight = 720;
+        public abstract bool Detail(ref byte[] bits, out int width, out int height);
+
+        // Frees what Detail() set up, once nobody looks at the picture any more.
+        public abstract void DropDetail();
+
         public abstract void Dispose();
 
         // CaptureMode=dxgi gets Desktop Duplication; if that cannot start (old Windows, remote
@@ -94,6 +105,8 @@ namespace ScreenAura
         private readonly IntPtr _bmp;
         private readonly IntPtr _oldBmp;
         private Rectangle _bounds;
+        private IntPtr _detailDc, _detailBmp, _detailOld;   // the sharp picture; made when first asked for
+        private int _detailW, _detailH;
 
         public GdiCapture(int monitorIndex)
         {
@@ -134,8 +147,56 @@ namespace ScreenAura
             GetDIBits(_memDc, _bmp, 0, (uint)_h, _bits, ref bmi, 0);
         }
 
+        // A second, larger read of the screen: the smallest size that is at least DetailWidth x
+        // DetailHeight, or the monitor's own size when it is smaller than that.
+        public override bool Detail(ref byte[] bits, out int width, out int height)
+        {
+            if (_detailDc == IntPtr.Zero)
+            {
+                double scale = Math.Min(1.0, Math.Max((double)DetailWidth / _bounds.Width, (double)DetailHeight / _bounds.Height));
+                _detailW = Math.Max(1, (int)Math.Round(_bounds.Width * scale));
+                _detailH = Math.Max(1, (int)Math.Round(_bounds.Height * scale));
+                IntPtr dc = GetDC(IntPtr.Zero);
+                _detailDc = CreateCompatibleDC(dc);
+                _detailBmp = CreateCompatibleBitmap(dc, _detailW, _detailH);
+                _detailOld = SelectObject(_detailDc, _detailBmp);
+                SetStretchBltMode(_detailDc, HALFTONE);
+                SetBrushOrgEx(_detailDc, 0, 0, IntPtr.Zero);
+                ReleaseDC(IntPtr.Zero, dc);
+            }
+            width = _detailW;
+            height = _detailH;
+            if (bits == null || bits.Length != width * height * 4) bits = new byte[width * height * 4];
+
+            IntPtr screen = GetDC(IntPtr.Zero);
+            StretchBlt(_detailDc, 0, 0, width, height,
+                       screen, _bounds.X, _bounds.Y, _bounds.Width, _bounds.Height,
+                       SRCCOPY);
+            ReleaseDC(IntPtr.Zero, screen);
+            var bmi = new BITMAPINFOHEADER
+            {
+                biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)),
+                biWidth = width,
+                biHeight = -height,   // negative => top-down
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0,
+            };
+            return GetDIBits(_detailDc, _detailBmp, 0, (uint)height, bits, ref bmi, 0) != 0;
+        }
+
+        public override void DropDetail()
+        {
+            if (_detailDc == IntPtr.Zero) return;
+            SelectObject(_detailDc, _detailOld);
+            DeleteObject(_detailBmp);
+            DeleteDC(_detailDc);
+            _detailDc = _detailBmp = _detailOld = IntPtr.Zero;
+        }
+
         public override void Dispose()
         {
+            DropDetail();
             SelectObject(_memDc, _oldBmp);
             DeleteObject(_bmp);
             DeleteDC(_memDc);

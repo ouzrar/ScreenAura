@@ -46,10 +46,93 @@ The app follows the volume by itself, so quiet and loud music both fill the stri
 in memory to drive the lights. It is never recorded, saved or sent anywhere.
 
 In every mode but Screen the colours go to the strip as they are: of the tuning settings only
-**Brightness** and the red, green and blue gains still apply.
+**Brightness**, the [colour calibration](#colour-calibration) and the red, green and blue gains
+still apply.
 
 When you stop ScreenAura, the strip goes back to whatever light it showed before. For a static
-light of your choice, use **One colour**.
+light of your choice, use **One colour**. To switch the strip off, use **Turn lights off**.
+
+## Lights off and on
+
+**Turn lights off** (button in the window, **File** menu, tray menu) stops streaming and switches
+the strip itself off. It stays off when you lock or wake the PC and when the app starts again,
+until you press **Turn lights on** or **Start**. **Stop** is different: it only stops streaming and
+hands the strip back to its own last light.
+
+## Colour calibration
+
+A strip mixes every colour from red, green and blue LEDs, and its mix is rarely the screen's:
+white comes out bluish, yellow comes out orange. **Calibrate colours** (button in the window,
+**Strip** menu, tray menu) corrects that by eye:
+
+![colour calibration window](docs/calibrate.png)
+
+1. Pick one of the seven basic colours: white, red, green, blue, yellow, cyan, magenta. The
+   screen fills with that colour and the whole strip lights up in it.
+2. Move the red, green and blue sliders until the light of the strip looks like the screen. For a
+   bluish white, lower Blue. For an orange yellow, lower Red.
+3. Go on to the next colour. Colours that already look right can be skipped.
+4. **Save**. **Cancel** keeps things as they were.
+
+Each of the seven colours then comes out exactly as you set it, and every colour in between is
+mixed from its neighbours: greys follow white, orange sits between red and yellow. The
+correction applies in every mode and at every brightness. **Reset all**, then **Save**, removes
+it.
+
+## Fix colours on a scene
+
+The calibration above sets the seven basic colours. **Fix a scene** (button in the window;
+**Fix colours on a scene** in the **Strip** menu and the tray menu) goes further: you correct the
+lights on a real picture, and the app learns from it.
+
+![fix colours on a scene window](docs/fix-scene.png)
+
+1. Pick the screen to watch, and play a scene where the lights look wrong. The window shows that
+   screen, sharp enough to pick colours from (1280x720 or more), with the strip's segments around
+   it, each in the colour the picture has there. The window can be made larger or maximised.
+2. Press **Hold the picture**. The strip stays on that frame, even if the film runs on.
+3. Click the segment that looks wrong, in the ring around the picture. A frame in the picture
+   shows the part of it that segment reads.
+4. Click in the picture the colour that part of the strip should have. A magnifier follows the
+   pointer and shows the colour a click takes; keep the button down and drag, and the strip
+   follows the pointer. **Other colour...** opens a colour chooser, for a colour that is nowhere
+   in the picture. Only the colour is taken from the spot you click, not how bright it is.
+5. Go on to the next segment that looks wrong, on this scene or, after **Back to live**, on
+   another one. **Save** keeps what you did, **Cancel** drops it.
+
+Every fix is one lesson: "where the picture has this colour, show that colour". The app applies
+it to every segment and every scene:
+
+- a colour you fixed comes out in the colour you picked for it, as bright as it was;
+- a colour like it gets most of the fix, less the more it differs, and a colour between several
+  fixes gets a blend of them, the nearest counting most;
+- a colour unlike any you fixed is left alone;
+- a fix made on a bright colour also moves the same colour when it is dim, in proportion, a
+  little less the bigger the difference in brightness.
+
+So fixing one orange segment moves all the orange ones with it, and the blue ones stay. A dot
+marks the segments a fix was made for. **Undo this fix** takes one back, **Forget all fixes**
+starts over. A new fix for a colour replaces the earlier one for that colour; up to 64 are kept.
+
+A fix changes the colour, never the brightness. How bright a segment is always follows the
+picture: picking a bright spot for a segment that reads dark gives that segment the spot's
+colour and leaves it dark, and no fix can make the strip brighter than it would be without it.
+A dark screen stays dark whatever was learned, and a black picture is not touched by any fix.
+For the same reason a spot that is nearly black cannot be picked, and a segment where the
+picture is nearly black cannot be fixed: there is no colour to go by.
+
+The picked colour goes through the gamma and the colour calibration, not through the
+saturation boost: at any saturation setting a fixed segment shows the colour you picked, as
+truly as the calibration allows. The fixes apply in Screen mode. The window keeps itself out
+of the captured picture, so it can sit on top of the film.
+
+Do the seven-colour calibration first and the scene fixes after it: fewer fixes are needed then.
+
+There is also **Calibrate with phone camera** (**Strip** menu, tray menu): it points your phone
+camera at the wall behind the strip and works out a correction matrix for Screen mode. It runs
+between your PC and your phone and never leaves your network. The two do not add up well: saving
+a manual calibration clears the phone one, because that was measured on the strip's colours as
+they were. Run the phone calibration after the manual one if you want both.
 
 ## What it does
 
@@ -62,8 +145,11 @@ light of your choice, use **One colour**.
 - Adaptive smoothing: small flicker is damped, a scene cut goes through at once.
 - Two capture methods: GDI, and DXGI Desktop Duplication for 4K displays, fullscreen games and
   HDR (HDR is tone-mapped).
-- Brightness, saturation, gamma, a dark cut-off, a minimum glow, per-channel gain, and a
-  phone-camera colour calibration.
+- Brightness, saturation, gamma, a dark cut-off, a minimum glow, per-channel gain, a colour
+  calibration by eye for the seven basic colours, and a phone-camera colour calibration.
+- **Fix a scene**: hold a picture, pick the right colour from it for the segments that look
+  wrong, and the app learns the corrections for every colour like them.
+- **Turn lights off** switches the strip off from the app, and on again.
 - Turns the strip off when you lock Windows, the display turns off or the PC sleeps, and back on
   afterwards.
 
@@ -105,10 +191,10 @@ Starting the app opens a window with every setting on sliders, tick boxes and li
 bar:
 
 - **Mode**: screen, music, microphone, one colour, rainbow.
-- **File**: start or stop streaming, reload or open `config.ini`, open the log, close to tray,
-  exit.
-- **Strip**: pick the model, test segments, calibrate colours, find the strip again, close
-  Govee Desktop.
+- **File**: start or stop streaming, turn the lights off or on, reload or open `config.ini`,
+  open the log, close to tray, exit.
+- **Strip**: pick the model, test segments, calibrate colours (by eye, or with the phone camera),
+  fix colours on a scene, find the strip again, close Govee Desktop.
 - **Settings**: start with Windows, turn the strip off with the display, the Govee Desktop
   switches, allow in Windows Firewall.
 - **Help**: licence and About.
@@ -132,10 +218,6 @@ plus quick presets for brightness, gamma and saturation.
 Govee's own desktop app streams to the strip in the same way, and two senders make it blink. By
 default ScreenAura steps aside while GoveeDesktop.exe is running; **Kill Govee Desktop** closes
 it and takes the strip.
-
-**Calibrate colours** points your phone camera at the wall behind the strip and works out a
-colour correction so the reflected light matches the screen. It runs between your PC and your
-phone and never leaves your network.
 
 ## Layout
 
@@ -169,6 +251,9 @@ ones.
 | `DarkCutoff` | Parts of the picture darker than this share of full brightness are sent as off; brighter parts stay as bright. Raise it when dark parts of the screen still light the strip (`0` = off, try 0.10 to 0.25) |
 | `MinGlow` | Dark parts of the picture never go below this level: they glow dim white instead of going off. `0` = off, so a dark screen gives a dark strip |
 | `GainR`, `GainG`, `GainB` | Per-channel output gain, for strips without a white LED whose white looks tinted |
+| `CalWhite`, `CalRed`, `CalGreen`, `CalBlue`, `CalYellow`, `CalCyan`, `CalMagenta` | The manual [colour calibration](#colour-calibration): the `red,green,blue` the strip is sent for each basic colour |
+| `ColourFixes` | What [Fix colours on a scene](#fix-colours-on-a-scene) has learned: `picture r,g,b>wanted r,g,b` entries separated by `;` |
+| `LightsOff` | `true` after **Turn lights off**: the strip stays off until it is turned on again |
 | `Mode` | `screen`, `music`, `mic`, `colour` or `rainbow`, see [Modes](#modes) |
 | `MusicStyle`, `MusicSensitivity` | `spectrum`, `pulse` or `ripple`, and how easily sound lights the strip (0.2 to 5) |
 | `Colour`, `EffectSpeed` | The colour for `Mode=colour` as `red,green,blue`, and the rainbow's speed |
@@ -198,8 +283,9 @@ The strip does not acknowledge packets and silently drops any frame whose length
 
 Each frame, the app reads the screen as a small grid, averages a band along each edge into one
 colour per segment, applies the dark cut-off, saturation, gamma and colour correction, and
-sends the result. The strip is remembered by its MAC address and looked up again on every
-start, so a new IP address from the router does not lose it.
+sends the result through the learned fixes, the colour calibration and the gains. The strip is
+remembered by its MAC address and looked up again on every start, so a new IP address from the
+router does not lose it.
 
 ## Files
 
@@ -219,6 +305,8 @@ start, so a new IP address from the router does not lose it.
 | `LightShow.cs` | The music, one-colour and rainbow modes |
 | `AudioCapture.cs` | PC sound and microphone input (WASAPI) |
 | `Config.cs` | The flat `key=value` config |
+| `ColourMap.cs`, `ColourCalibrationForm.cs` | The colour calibration by eye: the correction and its window |
+| `ColourFix.cs`, `ColourFixForm.cs` | Fix colours on a scene: the learning and its window |
 | `Calibration.cs`, `CameraServer.cs` | The phone-camera colour calibration |
 
 ## Releases
@@ -227,8 +315,10 @@ Push a `v*` tag and GitHub Actions builds the exe, stamps it with the tag's vers
 it to a release:
 
 ```bash
-git tag v2.1.0 && git push origin v2.1.0
+git tag v2.2.0 && git push origin v2.2.0
 ```
+
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 

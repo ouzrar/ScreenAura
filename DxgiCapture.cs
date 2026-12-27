@@ -41,8 +41,12 @@ namespace ScreenAura
         private string _lastError;
 
         private IntPtr _device, _context, _dupl, _mipTex, _mipView, _staging;
+        private IntPtr _detail;         // CPU-readable texture for Detail(); made when first asked for
         private int _srcW, _srcH;       // desktop size in pixels
         private uint _level;            // mip level we read
+        private uint _detailLevel;      // mip level Detail() reads: the smallest that is at least DetailWidth x DetailHeight
+        private int _detailW, _detailH;
+        private string _detailError;
         private int _format;            // pixel format of the textures above; 0 = not created yet
         private bool _hdrOutput;        // Windows has HDR switched on for this display
         private bool _float;            // frames are 16-bit float scRGB (HDR), not 8-bit BGRA
@@ -121,6 +125,69 @@ public DxgiCapture(int monitorIndex, int hdrPaperWhiteNits)
             }
         }
 
+        // The frame the last Capture() read, from a larger mip of the same texture: the GPU has
+        // built it already, so the cost is the copy to the CPU (8 MB for 1920x1080).
+        public override bool Detail(ref byte[] bits, out int width, out int height)
+        {
+            lock (_gate)
+            {
+                width = _detailW;
+                height = _detailH;
+                if (_disposed || _dupl == IntPtr.Zero || _format == 0) return false;   // no frame yet, or the capture is being reopened
+                try
+                {
+                    if (_detail == IntPtr.Zero)
+                    {
+                        var sd = new Texture2DDesc
+                        {
+                            Width = width, Height = height, MipLevels = 1, ArraySize = 1,
+                            Format = _format == FormatBgra8 ? FormatBgra8Srgb : _format, SampleCount = 1,
+                            Usage = 3,                 // D3D11_USAGE_STAGING
+                            CpuAccessFlags = 0x20000,  // D3D11_CPU_ACCESS_READ
+                        };
+                        Check(Fn<CreateTexture2DFn>(_device, 5)(_device, ref sd, IntPtr.Zero, out _detail), "CreateTexture2D (detail)");
+                    }
+                    if (bits == null || bits.Length != width * height * 4) bits = new byte[width * height * 4];
+                    byte[] target = bits;
+                    int w = width, h = height;
+                    _copyRegion(_context, _detail, 0, 0, 0, 0, _mipTex, _detailLevel, IntPtr.Zero);
+                    Check(_map(_context, _detail, 0, 1 /* D3D11_MAP_READ */, 0, out Mapped mapped), "Map (detail)");
+                    try
+                    {
+                        if (_float)
+                        {
+                            // Tone mapping two million texels takes a while on one core: rows are shared out.
+                            double scale = _nitsScale;
+                            System.Threading.Tasks.Parallel.For(0, h, () => new short[w * 4], (y, loop, row) =>
+                            {
+                                Marshal.Copy(IntPtr.Add(mapped.Data, y * mapped.RowPitch), row, 0, w * 4);
+                                ToneMapRow(row, target, y * w * 4, w, scale);
+                                return row;
+                            }, row => { });
+                        }
+                        else
+                            for (int y = 0; y < h; y++)
+                                Marshal.Copy(IntPtr.Add(mapped.Data, y * mapped.RowPitch), target, y * w * 4, w * 4);   // already BGRA sRGB bytes
+                    }
+                    finally { _unmap(_context, _detail, 0); }
+                    _detailError = null;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    if (ex.Message != _detailError) Log.Write("Sharp picture: " + ex.Message);
+                    _detailError = ex.Message;
+                    Free(ref _detail);
+                    return false;
+                }
+            }
+        }
+
+        public override void DropDetail()
+        {
+            lock (_gate) Free(ref _detail);
+        }
+
         // ---- setup ----
 
         private void Open()
@@ -190,6 +257,10 @@ public DxgiCapture(int monitorIndex, int hdrPaperWhiteNits)
                 // We read the smallest mip that is still at least MinGridWidth x MinGridHeight.
                 _level = 0;
                 while ((_srcW >> (int)(_level + 1)) >= MinGridWidth && (_srcH >> (int)(_level + 1)) >= MinGridHeight) _level++;
+                _detailLevel = 0;
+                while (_detailLevel < _level && (_srcW >> (int)(_detailLevel + 1)) >= DetailWidth && (_srcH >> (int)(_detailLevel + 1)) >= DetailHeight) _detailLevel++;
+                _detailW = Math.Max(1, _srcW >> (int)_detailLevel);
+                _detailH = Math.Max(1, _srcH >> (int)_detailLevel);
                 int w = Math.Max(1, _srcW >> (int)_level), h = Math.Max(1, _srcH >> (int)_level);
                 if (w != _w || h != _h || _bits == null)
                 {
@@ -221,6 +292,7 @@ public DxgiCapture(int monitorIndex, int hdrPaperWhiteNits)
         {
             if (format != FormatRgba16Float && format != FormatBgra8)
                 throw new Exception("unsupported desktop format " + format);
+            Free(ref _detail);
             Free(ref _staging);
             Free(ref _mipView);
             Free(ref _mipTex);
@@ -267,6 +339,7 @@ public DxgiCapture(int monitorIndex, int hdrPaperWhiteNits)
         private void Close()
         {
             _format = 0;
+            Free(ref _detail);
             Free(ref _staging);
             Free(ref _mipView);
             Free(ref _mipTex);

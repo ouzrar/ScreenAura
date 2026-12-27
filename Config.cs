@@ -21,6 +21,7 @@ namespace ScreenAura
         public bool StreamEvenIfGoveeDesktop = false;  // false = don't auto-stream while Govee's own desktop app runs (they fight over the strip); true = stream anyway
         public bool KillGoveeDesktop = false;          // true = kill GoveeDesktop.exe on every start instead of stepping aside
         public bool PauseOnDisplayOff = true;          // true = power the strip off while Windows has the display off
+        public bool LightsOff = false;      // true = the lights were turned off in the app: stay off until turned on again
 
         // --- strip layout (see Layout.cs) ---
         public int Segments = 20;           // segments on the strip = colours per packet
@@ -56,6 +57,12 @@ namespace ScreenAura
 
         // --- colour correction (filled in by tray -> Calibrate colours) ---
         public double[] Ccm = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };   // 3x3 row-major, applied after gamma
+        // Manual colour calibration (Calibrate colours): for white, red, green, blue, yellow, cyan and
+        // magenta, the R,G,B the strip is sent to show that colour. See ColourMap.
+        public int[] ColourCal = ColourMap.Identity();
+        // Fixes learned on scenes (Fix colours on a scene): six numbers each, the picture colour
+        // R,G,B and the colour wanted for it R,G,B. See ColourFix.
+        public int[] ColourFixes = new int[0];
         public int CalibPort = 8443;        // HTTPS port for the phone calibration page
 
         public static string FilePath =>
@@ -106,6 +113,7 @@ namespace ScreenAura
             c.StreamEvenIfGoveeDesktop = GetBool(map, "StreamEvenIfGoveeDesktop", c.StreamEvenIfGoveeDesktop);
             c.KillGoveeDesktop = GetBool(map, "KillGoveeDesktop", c.KillGoveeDesktop);
             c.PauseOnDisplayOff = GetBool(map, "PauseOnDisplayOff", c.PauseOnDisplayOff);
+            c.LightsOff = GetBool(map, "LightsOff", c.LightsOff);
             c.Segments = Clamp(GetInt(map, "Segments", c.Segments), 1, 84);   // 84: the packet length byte holds 2 + 3N
             c.SegmentsTop = Clamp(GetInt(map, "SegmentsTop", c.SegmentsTop), 0, 84);
             c.SegmentsRight = Clamp(GetInt(map, "SegmentsRight", c.SegmentsRight), 0, 84);
@@ -130,13 +138,15 @@ namespace ScreenAura
             c.Mode = Get(map, "Mode", c.Mode);
             c.MusicStyle = Get(map, "MusicStyle", c.MusicStyle);
             c.MusicSensitivity = ClampD(GetDouble(map, "MusicSensitivity", c.MusicSensitivity), 0.2, 5.0);
-            var colour = Get(map, "Colour", "").Split(',');
-            if (colour.Length == 3 && int.TryParse(colour[0].Trim(), out int cr) && int.TryParse(colour[1].Trim(), out int cg) && int.TryParse(colour[2].Trim(), out int cb))
-            {
-                c.ColourR = Clamp(cr, 0, 255); c.ColourG = Clamp(cg, 0, 255); c.ColourB = Clamp(cb, 0, 255);
-            }
+            if (GetRgb(map, "Colour", out int cr, out int cg, out int cb)) { c.ColourR = cr; c.ColourG = cg; c.ColourB = cb; }
             c.EffectSpeed = ClampD(GetDouble(map, "EffectSpeed", c.EffectSpeed), 0.1, 5.0);
             c.Ccm = GetDoubles(map, "Ccm", c.Ccm, 9);
+            for (int i = 0; i < ColourMap.Count; i++)
+                if (GetRgb(map, ColourMap.Keys[i], out int r, out int g, out int b))
+                {
+                    c.ColourCal[3 * i] = r; c.ColourCal[3 * i + 1] = g; c.ColourCal[3 * i + 2] = b;
+                }
+            c.ColourFixes = ColourFix.Parse(Get(map, "ColourFixes", ""));
             c.CalibPort = Clamp(GetInt(map, "CalibPort", c.CalibPort), 1024, 65535);
 
             // A file written by an older version lacks the newer keys. Write it again so they show
@@ -188,6 +198,9 @@ namespace ScreenAura
                 "KillGoveeDesktop=" + (KillGoveeDesktop ? "true" : "false") + "\n" +
                 "# PauseOnDisplayOff: true powers the strip off while Windows has the display off, on again after.\n" +
                 "PauseOnDisplayOff=" + (PauseOnDisplayOff ? "true" : "false") + "\n" +
+                "# LightsOff: true = the lights were turned off in the app (Turn lights off). The strip then stays\n" +
+                "# off, also after a restart, until Turn lights on or Start.\n" +
+                "LightsOff=" + (LightsOff ? "true" : "false") + "\n" +
                 "\n" +
                 "# --- Strip layout. Tray -> 'Test segments' lights the segments in strip order, 1 second each. ---\n" +
                 "# Segments: how many segments the strip has (H6168 TV backlight: 20, H6609 monitor strip: 10).\n" +
@@ -260,8 +273,8 @@ namespace ScreenAura
                 "#   mic     = the microphone\n" +
                 "#   colour  = one fixed colour (Colour below)\n" +
                 "#   rainbow = colours travelling around the screen\n" +
-                "# In every mode but screen the colours go to the strip as they are: only Brightness and\n" +
-                "# GainR/G/B still apply.\n" +
+                "# In every mode but screen the colours go to the strip as they are: only Brightness, the\n" +
+                "# manual colour calibration (Cal... below) and GainR/G/B still apply.\n" +
                 "Mode=" + ModeKey + "\n" +
                 "# MusicStyle: for Mode=music and Mode=mic.\n" +
                 "#   spectrum = bass at the bottom of the screen, treble at the top, each pitch its own colour\n" +
@@ -277,10 +290,53 @@ namespace ScreenAura
                 "EffectSpeed=" + EffectSpeed.ToString(CultureInfo.InvariantCulture) + "\n" +
                 "\n" +
                 "# --- Colour calibration ---\n" +
-                "# Ccm: 3x3 colour-correction matrix (row-major), set by tray -> Calibrate colours.\n" +
+                "# CalWhite ... CalMagenta: the manual calibration, set in the window under Calibrate colours.\n" +
+                "# For each basic colour: the red,green,blue (0-255 each) the strip is sent when the picture shows\n" +
+                "# that colour at full strength. Every other colour is mixed from these. It applies in every mode,\n" +
+                "# before GainR/G/B. A bluish white: lower the blue of CalWhite, e.g. CalWhite=255,255,170.\n" +
+                "# The values below change nothing: CalWhite=255,255,255, CalRed=255,0,0, CalGreen=0,255,0,\n" +
+                "# CalBlue=0,0,255, CalYellow=255,255,0, CalCyan=0,255,255, CalMagenta=255,0,255.\n" +
+                CalText() +
+                "# ColourFixes: what the window under Fix colours on a scene has learned. One entry per fix,\n" +
+                "# entries separated by ';': picture red,green,blue > wanted red,green,blue. Where the picture has\n" +
+                "# that colour the strip shows this one, as bright as the picture is there: only the kind of\n" +
+                "# colour counts, not its brightness. Picture colours like it follow, the more alike the more.\n" +
+                "# Screen mode only. Blank = none.\n" +
+                "ColourFixes=" + ColourFix.Format(ColourFixes) + "\n" +
+                "# Ccm: 3x3 colour-correction matrix (row-major), set by Calibrate with phone camera. Screen mode\n" +
+                "# only. Saving a manual calibration sets it back to 1,0,0,0,1,0,0,0,1 (no correction).\n" +
                 "Ccm=" + Join(Ccm) + "\n" +
                 "# CalibPort: HTTPS port for the phone calibration page.\n" +
                 "CalibPort=" + CalibPort + "\n";
+        }
+
+        private string CalText()
+        {
+            string text = "";
+            for (int i = 0; i < ColourMap.Count; i++)
+                text += ColourMap.Keys[i] + "=" + ColourCal[3 * i] + "," + ColourCal[3 * i + 1] + "," + ColourCal[3 * i + 2] + "\n";
+            return text;
+        }
+
+        // A "red,green,blue" value, each 0-255. False when the key is missing or is not three numbers.
+        private static bool GetRgb(Dictionary<string, string> m, string k, out int r, out int g, out int b)
+        {
+            r = g = b = 0;
+            var parts = Get(m, k, "").Split(',');
+            if (parts.Length != 3 || !int.TryParse(parts[0].Trim(), out r) || !int.TryParse(parts[1].Trim(), out g) || !int.TryParse(parts[2].Trim(), out b)) return false;
+            r = Clamp(r, 0, 255); g = Clamp(g, 0, 255); b = Clamp(b, 0, 255);
+            return true;
+        }
+
+        // True when the phone-camera matrix changes nothing.
+        public bool CcmIsIdentity
+        {
+            get
+            {
+                for (int i = 0; i < 9; i++)
+                    if (Math.Abs(Ccm[i] - (i % 4 == 0 ? 1 : 0)) > 1e-9) return false;
+                return true;
+            }
         }
 
         private static string Get(Dictionary<string, string> m, string k, string d) =>
